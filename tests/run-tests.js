@@ -2169,26 +2169,6 @@ const FOOD_CREATION_PATHS = [
     },
   },
   {
-    name: "AI compare result, single (addAiCompareResult)",
-    covers: ["addAiCompareResult"],
-    run: function (fu) {
-      fu.aiCompareResults = [{ name: "Curry", calories: 620, protein: 25, carbs: 60, fat: 30, fiber: 6, quantity_grams: 350 }];
-      M.actions.addAiCompareResult("0");
-    },
-  },
-  {
-    name: "AI compare result, combined (addAiCompareResultsCombined)",
-    covers: ["addAiCompareResultsCombined"],
-    run: function (fu) {
-      fu.aiDesc = "curry and rice";
-      fu.aiCompareResults = [
-        { name: "Curry", calories: 620, protein: 25, carbs: 60, fat: 30, fiber: 6, quantity_grams: 350 },
-        { name: "Rice", calories: 200, protein: 4, carbs: 44, fat: 0.5, fiber: 1, quantity_grams: 150 },
-      ];
-      M.actions.addAiCompareResultsCombined();
-    },
-  },
-  {
     name: "Recipe (confirmLogRecipe)",
     covers: ["confirmLogRecipe"],
     run: function (fu) {

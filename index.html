@@ -1538,15 +1538,41 @@ function offServingSizes(p) {
   return sizes;
 }
 
+function fetchTimeoutSignal(ms) {
+  try { return AbortSignal.timeout(ms); } catch (e) { return undefined; }
+}
+
+// Short-lived in-memory cache for remote food searches (30 entries, 5-min TTL) so
+// backspacing or re-typing a recent query returns instantly and saves USDA rate limits.
+const SEARCH_CACHE_TTL_MS = 5 * 60 * 1000;
+const SEARCH_CACHE_MAX = 30;
+const searchQueryCache = new Map();
+function getCachedSearch(key) {
+  const hit = searchQueryCache.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.at > SEARCH_CACHE_TTL_MS) { searchQueryCache.delete(key); return null; }
+  return hit.data;
+}
+function setCachedSearch(key, data) {
+  if (searchQueryCache.size >= SEARCH_CACHE_MAX) {
+    const oldest = searchQueryCache.keys().next().value;
+    if (oldest !== undefined) searchQueryCache.delete(oldest);
+  }
+  searchQueryCache.set(key, { at: Date.now(), data: data });
+}
+
 async function searchUSDA(query) {
+  const cacheKey = "usda:" + String(query || "").trim().toLowerCase();
+  const cached = getCachedSearch(cacheKey);
+  if (cached) return cached;
   try {
     // Personal key from settings when present (free at api.data.gov -- 1,000 requests/hour);
     // blank falls back to the shared DEMO_KEY (30/hour across everyone on this IP) so search
     // keeps working either way. The key syncs in the settings blob like the AI keys do.
     const key = encodeURIComponent((state.settings.usdaApiKey || "").trim() || "DEMO_KEY");
-    const r = await fetch("https://api.nal.usda.gov/fdc/v1/foods/search?query=" + encodeURIComponent(query) + "&pageSize=15&api_key=" + key);
+    const r = await fetch("https://api.nal.usda.gov/fdc/v1/foods/search?query=" + encodeURIComponent(query) + "&pageSize=15&api_key=" + key, { signal: fetchTimeoutSignal(8000) });
     const d = await r.json();
-    return (d.foods || []).map(function(f) {
+    const out = (d.foods || []).map(function(f) {
       const get = function(name) {
         const n = (f.foodNutrients || []).find(function(x){ return x.nutrientName === name; });
         return n ? round1(n.value) : 0;
@@ -1562,14 +1588,19 @@ async function searchUSDA(query) {
         servingSizes: usdaServingSizes(f),
       };
     });
+    if (out.length > 0) setCachedSearch(cacheKey, out);
+    return out;
   } catch (e) { return []; }
 }
 
 async function searchOpenFoodFacts(query) {
+  const cacheKey = "off:" + String(query || "").trim().toLowerCase();
+  const cached = getCachedSearch(cacheKey);
+  if (cached) return cached;
   try {
-    const r = await fetch("https://world.openfoodfacts.org/cgi/search.pl?search_terms=" + encodeURIComponent(query) + "&search_simple=1&action=process&json=1&page_size=10");
+    const r = await fetch("https://world.openfoodfacts.org/cgi/search.pl?search_terms=" + encodeURIComponent(query) + "&search_simple=1&action=process&json=1&page_size=10", { signal: fetchTimeoutSignal(8000) });
     const d = await r.json();
-    return (d.products || []).filter(function(p){ return p.nutriments && (p.product_name || "").trim(); }).map(function(p) {
+    const out = (d.products || []).filter(function(p){ return p.nutriments && (p.product_name || "").trim(); }).map(function(p) {
       const n = p.nutriments;
       const name = p.product_name || "Unknown";
       return {
@@ -1584,6 +1615,8 @@ async function searchOpenFoodFacts(query) {
         servingSizes: offServingSizes(p),
       };
     });
+    if (out.length > 0) setCachedSearch(cacheKey, out);
+    return out;
   } catch (e) { return []; }
 }
 
@@ -1629,15 +1662,23 @@ const GEMINI_MODEL = "gemini-4-hydrogen";
 const GEMINI_THINKING_LEVEL = "medium";
 
 async function geminiGenerateContent(parts, apiKey) {
-  const r = await fetch("https://generativelanguage.googleapis.com/v1beta/models/" + GEMINI_MODEL + ":generateContent?key=" + apiKey, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      contents: [{ parts: parts }],
-      generationConfig: { thinkingConfig: { thinkingLevel: GEMINI_THINKING_LEVEL } },
-    }),
-  });
-  const d = await r.json();
+  const cleanKey = encodeURIComponent((apiKey || "").trim());
+  let r;
+  try {
+    r = await fetch("https://generativelanguage.googleapis.com/v1beta/models/" + GEMINI_MODEL + ":generateContent?key=" + cleanKey, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: fetchTimeoutSignal(45000),
+      body: JSON.stringify({
+        contents: [{ parts: parts }],
+        generationConfig: { thinkingConfig: { thinkingLevel: GEMINI_THINKING_LEVEL } },
+      }),
+    });
+  } catch (e) {
+    return { error: (e && e.name === "TimeoutError") ? "Gemini took too long to respond — please try again." : (e && e.message) || "Network error" };
+  }
+  let d;
+  try { d = await r.json(); } catch (e) { return { error: "Gemini returned an unreadable response (HTTP " + r.status + ")." }; }
   if (d.error) return { error: d.error.message || "API error" };
   const cand = d.candidates && d.candidates[0];
   const respParts = (cand && cand.content && cand.content.parts) || [];
@@ -4215,15 +4256,18 @@ async function liveFoodSearch(q, mySeq) {
   const fu = foodUi();
   fu.searching = true;
   patchFoodResultsBlock();
-  const usdaP = searchUSDA(q);
-  const offP = searchOpenFoodFacts(q);
-  const usda = await usdaP, off = await offP;
-  if (mySeq !== foodSearchSeq) return; // superseded by further typing or an explicit search
-  fu.recipeResults = matchingRecipes(q);
-  fu.historyResults = historyExcludingRecipes(fu.recipeResults, localFoodMatches(q));
-  fu.results = dbResultsExcludingHistory(fu.historyResults, usda.concat(off));
-  fu.searching = false;
-  patchFoodResultsBlock();
+  let usda = [], off = [], remaining = 2;
+  function publish() {
+    if (mySeq !== foodSearchSeq) return; // superseded by further typing or an explicit search
+    fu.recipeResults = matchingRecipes(q);
+    fu.historyResults = historyExcludingRecipes(fu.recipeResults, localFoodMatches(q));
+    fu.results = dbResultsExcludingHistory(fu.historyResults, usda.concat(off));
+    fu.searching = remaining > 0;
+    patchFoodResultsBlock();
+  }
+  const usdaP = searchUSDA(q).then(function(res) { usda = res; remaining--; publish(); });
+  const offP = searchOpenFoodFacts(q).then(function(res) { off = res; remaining--; publish(); });
+  await Promise.all([usdaP, offP]);
 }
 
 actions.doFoodSearch = async function() {
@@ -4240,15 +4284,19 @@ actions.doFoodSearch = async function() {
   fu.results = [];
   rerender();
 
-  const usdaP = searchUSDA(q);
-  const offP = searchOpenFoodFacts(q);
-  const usda = await usdaP, off = await offP;
-  if (mySeq !== foodSearchSeq) return; // superseded by further typing or another explicit search
-  fu.recipeResults = matchingRecipes(qLower);
-  fu.historyResults = historyExcludingRecipes(fu.recipeResults, localFoodMatches(qLower));
-  fu.results = dbResultsExcludingHistory(fu.historyResults, usda.concat(off));
-  fu.searching = false;
-  rerender();
+  let usda = [], off = [], remaining = 2;
+  function publish() {
+    if (mySeq !== foodSearchSeq) return; // superseded by further typing or another explicit search
+    fu.recipeResults = matchingRecipes(qLower);
+    fu.historyResults = historyExcludingRecipes(fu.recipeResults, localFoodMatches(qLower));
+    fu.results = dbResultsExcludingHistory(fu.historyResults, usda.concat(off));
+    fu.searching = remaining > 0;
+    patchFoodResultsBlock();
+  }
+  const usdaP = searchUSDA(q).then(function(res) { usda = res; remaining--; publish(); });
+  const offP = searchOpenFoodFacts(q).then(function(res) { off = res; remaining--; publish(); });
+  await Promise.all([usdaP, offP]);
+  if (mySeq === foodSearchSeq) rerender();
 };
 
 actions.openWizard = function(type) { foodUi().wizardType = type; foodUi().wizard = { step: 0, selections: {}, weight: "", servingBasis: null, qty: "1", showAI: false, aiDesc: "", aiLoading: false, aiError: null, searchResults: [], searching: false, selectedFood: null, searchFailedQuery: null }; rerender(); };
@@ -4461,6 +4509,8 @@ async function startBarcodeCamera() {
     // Consecutive detect() failures -- see BARCODE_DETECT_FAIL_LIMIT. Reset on any frame that
     // detects cleanly, so a transient failure (video still warming up) never trips the warning.
     let detectFailures = 0;
+    let lastDetectAt = 0;
+    const BARCODE_DETECT_INTERVAL_MS = 80; // ~12 FPS: fast confirmation without hammering CPU/battery at 60 FPS
     const tick = async function() {
       // Two ways this session is over: the screen closed, or a stop/newer start superseded it.
       // The second check is load-bearing: an await inside the previous tick resumes AFTER
@@ -4487,6 +4537,12 @@ async function startBarcodeCamera() {
         detectFailures = 0; // a frame of "no data yet" on the fresh element is expected
         scanDiagBump("swaps");
       }
+      const nowMs = Date.now();
+      if (nowMs - lastDetectAt < BARCODE_DETECT_INTERVAL_MS) {
+        barcodeDetectionRAF = requestAnimationFrame(tick);
+        return;
+      }
+      lastDetectAt = nowMs;
       let step = null;
       try {
         const codes = await detector.detect(video);
@@ -6090,7 +6146,6 @@ function renderAIForm(fu) {
       btn({ label: (fu.aiPhoto ? "Photo Added \u2713" : "\u{1F4F7} Take or Choose Photo"), action: "clickPhotoInput", outline: true, small: true }) +
       (fu.aiPhoto ? btn({ label: "Remove", action: "removeAiPhoto", outline: true, small: true, color: "danger" }) : '') +
     '</div>' +
-    (fu.aiPhoto && state.settings.aiProvider === "gemini" ? '<div style="color:' + C.warning + ';font-size:11px;margin-top:6px">Gemini’s estimate is text-only — it won’t see this photo.</div>' : '') +
     '</div>';
 
   if (fu.aiError) {
@@ -6101,50 +6156,10 @@ function renderAIForm(fu) {
     html += renderAiResultsBlock(aiProviderLabel(state.settings.aiProvider) + " Results:", C.success, fu.aiResults, "addAiResult", "addAiResultsCombined");
   }
 
-  html += renderAiComparison(fu);
-
   html += '<div class="row">' +
     btn({ label: "Cancel", action: "closeAIScreen", outline: true, full: true }) +
     btn({ id: "aiEstimateBtn", label: fu.aiLoading ? "Estimating..." : "\u2728 Estimate", action: "runAIEstimate", full: true, disabled: fu.aiLoading || (!fu.aiDesc.trim() && !fu.aiPhoto) }) +
   '</div>';
-  return html;
-}
-
-function renderAiComparison(fu) {
-  if (!fu.aiCompareError && !fu.aiCompareResults) return '';
-  let html = '<div style="margin-top:4px;margin-bottom:16px">';
-  html += '<div style="color:' + C.textSec + ';font-size:13px;font-weight:600;margin-bottom:8px">Gemini Comparison</div>';
-  if (fu.aiCompareError) {
-    html += '<div style="padding:10px 12px;background:' + C.warning + '15;border-radius:8px;color:' + C.warning + ';font-size:13px">' + esc(fu.aiCompareError) + '</div></div>';
-    return html;
-  }
-  const primaryLabel = aiProviderLabel(state.settings.aiProvider);
-  const a = sumAiItems(fu.aiResults);
-  const b = sumAiItems(fu.aiCompareResults);
-  const metrics = [["Calories", "calories", C.calories, ""], ["Protein", "protein", C.protein, "g"], ["Carbs", "carbs", C.carbs, "g"], ["Fat", "fat", C.fat, "g"]];
-
-  html += '<div style="background:' + C.inputBg + ';border:1px solid ' + C.border + ';border-radius:10px;padding:12px 14px">';
-  html += '<div style="display:flex;font-size:11px;color:' + C.textMut + ';margin-bottom:8px"><div style="flex:1"></div><div style="width:64px;text-align:right">' + esc(primaryLabel) + '</div><div style="width:64px;text-align:right">Gemini</div></div>';
-  metrics.forEach(function(m) {
-    const va = a[m[1]], vb = b[m[1]];
-    const denom = Math.max(va, vb, 1);
-    const pctDiff = Math.abs(va - vb) / denom * 100;
-    const notable = pctDiff >= 15;
-    html += '<div style="display:flex;align-items:center;padding:4px 0' + (notable ? ';background:' + C.warning + '11;border-radius:6px' : '') + '">' +
-      '<div style="flex:1;font-size:13px;color:' + m[2] + '">' + m[0] + '</div>' +
-      '<div style="width:64px;text-align:right;font-size:13px;color:' + C.text + '">' + (Math.round(va * 10) / 10) + m[3] + '</div>' +
-      '<div style="width:64px;text-align:right;font-size:13px;color:' + C.text + '">' + (Math.round(vb * 10) / 10) + m[3] + '</div>' +
-    '</div>';
-    if (notable) {
-      html += '<div style="text-align:right;font-size:11px;color:' + C.warning + ';margin-bottom:2px">⚠ differs by ' + Math.round(pctDiff) + '%</div>';
-    }
-  });
-  html += '</div>';
-  if (fu.aiPhoto) {
-    html += '<div style="color:' + C.textMut + ';font-size:11px;margin-top:6px">Gemini’s estimate is text-only — it doesn’t see the attached photo.</div>';
-  }
-  html += renderAiResultsBlock("Gemini Results:", C.textSec, fu.aiCompareResults, "addAiCompareResult", "addAiCompareResultsCombined");
-  html += '</div>';
   return html;
 }
 
@@ -6287,49 +6302,6 @@ actions.addAiResultsCombined = function() {
   });
   rerender();
 };
-
-// Same as addAiResult/addAiResultsCombined above, but for the Gemini comparison results --
-// lets you log Gemini's numbers instead of the primary provider's when they disagree and you
-// trust one over the other. Shares the same debounce lock since both sets of buttons live on
-// the same screen and a double-tap across either is exactly what it's meant to guard against.
-actions.addAiCompareResult = function(idxStr) {
-  const fu = foodUi();
-  const now = Date.now();
-  if (fu._aiAddLock && now - fu._aiAddLock < 600) return;
-  fu._aiAddLock = now;
-  const item = fu.aiCompareResults[parseInt(idxStr, 10)];
-  if (!item) return;
-  const grams = aiItemGrams(item);
-  addFoodToLog({
-    id: "ai_" + Date.now() + "_cmp" + idxStr, name: item.name, source: "AI Estimate",
-    calories: item.calories, protein: item.protein, carbs: item.carbs, fat: item.fat, fiber: item.fiber || 0,
-    state: "—", loggedWeight: grams, baseGrams: grams,
-    loggedMacros: { calories: item.calories, protein: item.protein, carbs: item.carbs, fat: item.fat, fiber: item.fiber || 0 },
-    timestamp: new Date().toISOString(), photo: fu.aiPhoto || null,
-  });
-  rerender();
-};
-
-actions.addAiCompareResultsCombined = function() {
-  const fu = foodUi();
-  const now = Date.now();
-  if (fu._aiAddLock && now - fu._aiAddLock < 600) return;
-  fu._aiAddLock = now;
-  const items = fu.aiCompareResults || [];
-  if (items.length === 0) return;
-  const totals = sumAiItems(items);
-  const name = fu.aiDesc.trim() || items.map(function(i){ return i.name; }).join(", ");
-  const grams = positiveGramsOr(round1(totals.weight), 100);
-  addFoodToLog({
-    id: "ai_" + Date.now() + "_cmpcombined", name: name, source: "AI Estimate",
-    calories: Math.round(totals.calories), protein: round1(totals.protein), carbs: round1(totals.carbs), fat: round1(totals.fat), fiber: round1(totals.fiber),
-    state: "—", loggedWeight: grams, baseGrams: grams,
-    loggedMacros: { calories: Math.round(totals.calories), protein: round1(totals.protein), carbs: round1(totals.carbs), fat: round1(totals.fat), fiber: round1(totals.fiber) },
-    timestamp: new Date().toISOString(), photo: fu.aiPhoto || null,
-  });
-  rerender();
-};
-
 
 // ============================================================
 // FOOD WIZARD SCREEN
