@@ -4593,14 +4593,14 @@ test("the feed is SHADOW MODE: it never moves the day's actual targets", functio
   test("renderInsightsSection: renders, and gates the button on having a key", function () {
     const prevUi = M.state.ui;
     M.state.ui = {};
-    M.state.settings.claudeApiKey = "";
+    M.state.settings.geminiApiKey = "";
     const noKey = M.renderInsightsSection();
     assertEqual(noKey.indexOf('data-action="generateInsights"') > -1, true, "the button exists");
     assertEqual(noKey.indexOf("disabled") > -1, true, "but is disabled without a key");
-    M.state.settings.claudeApiKey = "sk-x";
+    M.state.settings.geminiApiKey = "gk-x";
     const withKey = M.renderInsightsSection();
     assertEqual(withKey.indexOf("AI Settings to use this"), -1, "no key warning once a key exists");
-    M.state.settings.claudeApiKey = "";
+    M.state.settings.geminiApiKey = "";
     M.state.ui = prevUi;
   });
 
@@ -5112,18 +5112,14 @@ test("the feed is SHADOW MODE: it never moves the day's actual targets", functio
     assertEqual(review.indexOf("batchRowSearch") > -1, true, "inline search chip");
     assertEqual(review.indexOf("batchRowAi") > -1, true, "inline estimate chip");
   });
-  test("renderAISection: the describe-a-meal provider toggle, with the key field following it", function () {
+  test("renderAISection: shows Gemini 4 Hydrogen (Medium) with only the Gemini key field", function () {
     const prevSet = JSON.parse(JSON.stringify(M.state.settings));
     M.state.settings.aiEnabled = true;
-    M.state.settings.aiProvider = "gemini";
-    M.state.settings.compareWithGemini = false;
-    M.state.settings.batchAiProvider = "gemini";
-    let html = M.renderAISection();
-    assertEqual(html.indexOf("setBatchAiProvider") > -1, true, "the Gemini/Claude toggle renders");
-    assertEqual(html.indexOf('data-bind="claudeApiKey"') === -1, true, "no Claude key field while nothing uses Claude");
-    M.state.settings.batchAiProvider = "claude";
-    html = M.renderAISection();
-    assertEqual(html.indexOf('data-bind="claudeApiKey"') > -1, true, "choosing Claude for describe-a-meal surfaces its key field");
+    const html = M.renderAISection();
+    assertEqual(html.indexOf("Gemini 4 Hydrogen (Medium)") > -1, true, "shows Gemini 4 Hydrogen (Medium)");
+    assertEqual(html.indexOf('data-bind="geminiApiKey"') > -1, true, "shows Gemini key field");
+    assertEqual(html.indexOf('data-bind="claudeApiKey"') === -1, true, "no Claude key field");
+    assertEqual(html.indexOf("setBatchAiProvider") === -1, true, "no Gemini/Claude toggle");
     M.state.settings = prevSet;
   });
 

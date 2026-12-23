@@ -195,7 +195,7 @@ const DEFAULT_SETTINGS = {
   goalType: "cut", // "cut" | "bulk" | "maintain"
   goalWeight: 150, goalDate: "2026-09-14", goalRatePerWeek: "",
   startWeight: null, startDate: null,
-  aiProvider: "claude-sonnet", aiEnabled: true, geminiApiKey: "", claudeApiKey: "", compareWithGemini: false, batchAiProvider: "gemini",
+  aiProvider: "gemini", aiEnabled: true, geminiApiKey: "",
   usdaApiKey: "", // personal api.data.gov key; blank = the shared, rate-limited DEMO_KEY
   macroPreset: "Custom",
   macroLocks: { protein: false, carbs: false, fat: false },
@@ -320,8 +320,34 @@ function saveSettings() { recordTargetChange(); db.set("settings", state.setting
 function saveFoodLogs() { db.set("foodLogs", state.foodLogs); scheduleCloudSync("foodLogs", pushFoodLogsToCloud); }
 function saveWeights() { db.set("weights", state.weights); scheduleCloudSync("weights", pushWeightsToCloud); }
 function saveFavorites() { db.set("favorites", state.favorites); scheduleCloudSync("favorites", pushFavoritesToCloud); }
-function saveRecentFoods() { db.set("recentFoods", state.recentFoods); scheduleCloudSync("recentFoods", pushRecentFoodsToCloud); }
-function saveFoodCache() { db.set("foodCache", state.foodCache); scheduleCloudSync("foodCache", pushFoodCacheToCloud); }
+// Debounce secondary cache writes (recentFoods, foodCache) to avoid synchronous
+// JSON.stringify + localStorage.setItem stalls during rapid adds, while keeping
+// foodLogs synchronous. Flushed on pagehide so nothing is lost on close.
+const deferredDbTimers = {};
+const deferredDbFns = {};
+function scheduleDbSet(key, fn) {
+  if (typeof window === "undefined") { fn(); return; }
+  deferredDbFns[key] = fn;
+  if (deferredDbTimers[key]) clearTimeout(deferredDbTimers[key]);
+  deferredDbTimers[key] = setTimeout(function() {
+    delete deferredDbTimers[key];
+    const run = deferredDbFns[key];
+    delete deferredDbFns[key];
+    if (run) run();
+  }, 150);
+}
+function flushDeferredDbSets() {
+  Object.keys(deferredDbTimers).forEach(function(key) {
+    clearTimeout(deferredDbTimers[key]);
+    delete deferredDbTimers[key];
+    const run = deferredDbFns[key];
+    delete deferredDbFns[key];
+    if (run) run();
+  });
+}
+
+function saveRecentFoods() { scheduleDbSet("recentFoods", function() { db.set("recentFoods", state.recentFoods); }); scheduleCloudSync("recentFoods", pushRecentFoodsToCloud); }
+function saveFoodCache() { scheduleDbSet("foodCache", function() { db.set("foodCache", state.foodCache); }); scheduleCloudSync("foodCache", pushFoodCacheToCloud); }
 function saveRecipes() { db.set("recipes", state.recipes); scheduleCloudSync("recipes", pushRecipesToCloud); }
 function saveCustomBarcodes() { db.set("customBarcodes", state.customBarcodes); scheduleCloudSync("customBarcodes", pushCustomBarcodesToCloud); }
 function saveDayBoosts() { db.set("dayBoosts", state.dayBoosts); scheduleCloudSync("dayBoosts", pushDayBoostsToCloud); }
@@ -1599,48 +1625,40 @@ async function searchBarcode(code) {
   } catch (e) { return { error: "Open Food Facts sent back an unreadable response." }; }
 }
 
-async function estimateWithClaude(description, photoBase64, model, apiKey) {
-  const content = [];
-  if (photoBase64) content.push({ type: "image", source: { type: "base64", media_type: "image/jpeg", data: photoBase64 } });
+const GEMINI_MODEL = "gemini-4-hydrogen";
+const GEMINI_THINKING_LEVEL = "medium";
+
+async function geminiGenerateContent(parts, apiKey) {
+  const r = await fetch("https://generativelanguage.googleapis.com/v1beta/models/" + GEMINI_MODEL + ":generateContent?key=" + apiKey, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      contents: [{ parts: parts }],
+      generationConfig: { thinkingConfig: { thinkingLevel: GEMINI_THINKING_LEVEL } },
+    }),
+  });
+  const d = await r.json();
+  if (d.error) return { error: d.error.message || "API error" };
+  const cand = d.candidates && d.candidates[0];
+  const respParts = (cand && cand.content && cand.content.parts) || [];
+  const text = respParts.filter(function(p) { return !p.thought; }).map(function(p) { return p.text || ""; }).join("");
+  return { text: text };
+}
+
+async function estimateWithGemini(description, apiKey, photoBase64) {
+  const parts = [];
+  if (photoBase64) parts.push({ inline_data: { mime_type: "image/jpeg", data: photoBase64 } });
   const desc = (description || "").trim();
   let promptText;
   if (desc && photoBase64) promptText = 'Estimate the macronutrients for this food: "' + desc + '". A photo is attached for additional context.';
   else if (photoBase64) promptText = 'Estimate the macronutrients for the food shown in this photo.';
   else promptText = 'Estimate the macronutrients for this food: "' + desc + '".';
   promptText += ' Return ONLY valid JSON (no markdown fences) as an array: [{"name":"food name","quantity_grams":number,"calories":number,"protein":number,"carbs":number,"fat":number,"fiber":number,"reason":"one short sentence on how you arrived at this estimate, e.g. the assumed cut/portion/preparation"}]. Estimate realistic portion sizes. Be as accurate as possible.';
-  content.push({ type: "text", text: promptText });
+  parts.push({ text: promptText });
   try {
-    const modelId = model === "claude-sonnet" ? "claude-sonnet-5" : "claude-haiku-4-5-20251001";
-    const r = await fetch("https://api.anthropic.com/v1/messages", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-api-key": apiKey,
-        "anthropic-version": "2023-06-01",
-        "anthropic-dangerous-direct-browser-access": "true"
-      },
-      body: JSON.stringify({ model: modelId, max_tokens: 1200, messages: [{ role: "user", content: content }] }),
-    });
-    const d = await r.json();
-    if (d.error) { console.error("Claude API error:", d.error); return { error: d.error.message || "API error" }; }
-    const text = (d.content || []).map(function(i){ return i.text || ""; }).join("");
-    const clean = text.replace(/```json|```/g, "").trim();
-    return { data: JSON.parse(clean) };
-  } catch (e) { console.error("AI error:", e); return { error: e.message }; }
-}
-
-async function estimateWithGemini(description, apiKey) {
-  try {
-    const r = await fetch("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent?key=" + apiKey, {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        contents: [{ parts: [{ text: 'Estimate macronutrients for: "' + description + '". Return ONLY valid JSON array: [{"name":"food name","quantity_grams":number,"calories":number,"protein":number,"carbs":number,"fat":number,"fiber":number,"reason":"one short sentence on how you arrived at this estimate, e.g. the assumed cut/portion/preparation"}].' }] }],
-      }),
-    });
-    const d = await r.json();
-    if (d.error) return { error: d.error.message || "API error" };
-    const text = d.candidates && d.candidates[0] && d.candidates[0].content.parts[0].text || "";
-    return { data: JSON.parse(text.replace(/```json|```/g, "").trim()) };
+    const res = await geminiGenerateContent(parts, apiKey);
+    if (res.error) return { error: res.error };
+    return { data: JSON.parse((res.text || "").replace(/```json|```/g, "").trim()) };
   } catch (e) { return { error: e.message }; }
 }
 
@@ -1739,13 +1757,33 @@ let barcodeDetectionRAF = null; // requestAnimationFrame handle for the scan loo
 let barcodeSessionSeq = 0; // bumped by every camera start/stop: a tick left over from a stopped session must drop out
 
 // ---- Toast (brief "Food Added" style confirmation) ----
+// Updates a standalone #macrolog-toast element directly so showing/hiding a toast
+// never triggers a full-app rerender() or drops taps/focus mid-entry.
 let toastToken = 0;
 function showToast(message) {
   const token = ++toastToken;
   state.toast = message;
-  rerender();
+  if (typeof document !== "undefined" && document.body) {
+    let el = document.getElementById("macrolog-toast");
+    if (!el) {
+      el = document.createElement("div");
+      el.id = "macrolog-toast";
+      el.className = "toast";
+      document.body.appendChild(el);
+    }
+    el.textContent = message;
+    el.style.animation = "none";
+    void el.offsetWidth; // restart toastPop animation
+    el.style.animation = "";
+  }
   setTimeout(function() {
-    if (toastToken === token) { state.toast = null; rerender(); }
+    if (toastToken === token) {
+      state.toast = null;
+      if (typeof document !== "undefined") {
+        const el = document.getElementById("macrolog-toast");
+        if (el && el.parentNode) el.parentNode.removeChild(el);
+      }
+    }
   }, 900);
 }
 
@@ -2089,8 +2127,7 @@ function renderApp() {
         tabBtn("weight", "\u{1F4C8}", "Weight") +
         tabBtn("strategy", "⚙", "Strategy") +
       '</div>' +
-    '</div>' +
-    (s.toast ? '<div class="toast">' + esc(s.toast) + '</div>' : '');
+    '</div>';
 }
 
 function tabBtn(key, icon, label) {
@@ -5403,10 +5440,10 @@ function batchUi() {
   return state.ui.food ? state.ui.food.batchEntry : null;
 }
 function batchProvider() {
-  return state.settings.batchAiProvider === "claude" ? "claude" : "gemini";
+  return "gemini";
 }
 function batchProviderKey() {
-  return batchProvider() === "claude" ? (state.settings.claudeApiKey || "").trim() : (state.settings.geminiApiKey || "").trim();
+  return (state.settings.geminiApiKey || "").trim();
 }
 
 // The numbered identity index the model matches against. Recipes come FIRST so the live
@@ -5443,34 +5480,9 @@ function buildBatchIdentifyPrompt(text, indexFoods) {
 
 async function batchIdentifyWithGemini(promptText, apiKey) {
   try {
-    const r = await fetch("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent?key=" + apiKey, {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ contents: [{ parts: [{ text: promptText }] }] }),
-    });
-    const d = await r.json();
-    if (d.error) return { error: d.error.message || "API error" };
-    const text = d.candidates && d.candidates[0] && d.candidates[0].content.parts[0].text || "";
-    return { data: JSON.parse(text.replace(/```json|```/g, "").trim()) };
-  } catch (e) { return { error: e.message }; }
-}
-async function batchIdentifyWithClaude(promptText, apiKey) {
-  try {
-    // Same model choice as the AI food estimator's Claude path.
-    const modelId = state.settings.aiProvider === "claude-sonnet" ? "claude-sonnet-5" : "claude-haiku-4-5-20251001";
-    const r = await fetch("https://api.anthropic.com/v1/messages", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-api-key": apiKey,
-        "anthropic-version": "2023-06-01",
-        "anthropic-dangerous-direct-browser-access": "true"
-      },
-      body: JSON.stringify({ model: modelId, max_tokens: 3000, messages: [{ role: "user", content: promptText }] }),
-    });
-    const d = await r.json();
-    if (d.error) return { error: d.error.message || "API error" };
-    const text = (d.content || []).map(function(i){ return i.text || ""; }).join("");
-    return { data: JSON.parse(text.replace(/```json|```/g, "").trim()) };
+    const res = await geminiGenerateContent([{ text: promptText }], apiKey);
+    if (res.error) return { error: res.error };
+    return { data: JSON.parse((res.text || "").replace(/```json|```/g, "").trim()) };
   } catch (e) { return { error: e.message }; }
 }
 
@@ -5599,15 +5611,14 @@ actions.batchIdentify = async function() {
   if (!be || be.loading) return;
   const text = (be.text || "").trim();
   if (!text) { be.error = "Describe what you ate first — e.g. “oikos yogurt, 250 g, sourdough, 100 g”."; rerender(); return; }
-  const provider = batchProvider();
   const key = batchProviderKey();
-  if (!key) { be.error = "Add your " + (provider === "claude" ? "Claude" : "Gemini") + " API key under Strategy → AI Settings first."; rerender(); return; }
+  if (!key) { be.error = "Add your Gemini API key under Strategy → AI Settings first."; rerender(); return; }
   const index = batchFoodIndex();
   const mySeq = ++batchIdentifySeq;
   be.loading = true; be.error = null;
   rerender();
   const prompt = buildBatchIdentifyPrompt(text, index);
-  const res = provider === "claude" ? await batchIdentifyWithClaude(prompt, key) : await batchIdentifyWithGemini(prompt, key);
+  const res = await batchIdentifyWithGemini(prompt, key);
   if (mySeq !== batchIdentifySeq || batchUi() !== be) return; // exited or superseded: drop
   be.loading = false;
   if (res.error) { be.error = res.error; rerender(); return; }
@@ -5794,15 +5805,12 @@ actions.batchRowAi = async function(idxStr) {
   const idx = parseInt(idxStr, 10);
   const row = be.items[idx];
   if (!row || row.status !== "pending" || (row.ai && row.ai.loading)) return;
-  const provider = batchProvider();
   const key = batchProviderKey();
-  if (!key) { row.ai = { loading: false, error: "Add your " + (provider === "claude" ? "Claude" : "Gemini") + " API key under Strategy → AI Settings first." }; rerender(); return; }
+  if (!key) { row.ai = { loading: false, error: "Add your Gemini API key under Strategy → AI Settings first." }; rerender(); return; }
   row.ai = { loading: true, error: null };
   rerender();
   const desc = row.phrase || row.name;
-  const res = provider === "claude"
-    ? await estimateWithClaude(desc, null, state.settings.aiProvider, key)
-    : await estimateWithGemini(desc, key);
+  const res = await estimateWithGemini(desc, key);
   const beNow = batchUi();
   if (!beNow || !beNow.items || beNow.items[idx] !== row) return; // screen left or reset: drop
   if (res.error) { row.ai = { loading: false, error: res.error }; rerender(); return; }
@@ -5904,7 +5912,7 @@ function renderBatchRow(row, i, be) {
 
 function renderBatchEntryScreen(fu) {
   const be = fu.batchEntry;
-  const providerName = batchProvider() === "claude" ? "Claude" : "Gemini";
+  const providerName = "Gemini";
   if (!be.items) {
     return card(
       '<h3 class="cardTitle" style="margin-bottom:4px">\u{1F4DD} Describe a Meal</h3>' +
@@ -6157,7 +6165,7 @@ changeActions.aiPhoto = function(el) {
   if (!file) return;
   // Compressed on-device exactly like a progress photo (1600px / q0.8, ~200-400KB) instead
   // of the raw camera file (2026-09-11: a 4.9MB original was what overflowed localStorage).
-  // Also a smaller API upload, and comfortably inside Claude's 5MB image limit.
+  // Also a smaller API upload, well within Gemini's image limit.
   compressPhotoFile(file, function(dataUrl) {
     if (!dataUrl) { showToast("Couldn’t read that photo"); return; }
     const fu = foodUi();
@@ -6174,8 +6182,6 @@ changeActions.aiPhoto = function(el) {
 };
 
 function aiProviderLabel(provider) {
-  if (provider === "claude-sonnet") return "Sonnet";
-  if (provider === "claude-haiku") return "Haiku";
   return "Gemini";
 }
 
@@ -6224,31 +6230,16 @@ actions.runAIEstimate = async function() {
   rerender();
 
   const set = state.settings;
-  const isClaudePrimary = set.aiProvider === "claude-haiku" || set.aiProvider === "claude-sonnet";
-  const doCompare = isClaudePrimary && set.compareWithGemini;
-
   let primaryP;
-  if (set.aiProvider === "gemini" && set.geminiApiKey) {
-    primaryP = estimateWithGemini(fu.aiDesc, set.geminiApiKey);
-  } else if (!set.claudeApiKey) {
-    primaryP = Promise.resolve({ error: "No Claude API key set. Add one in Strategy \u2192 AI Settings, or switch provider to Gemini." });
+  if (!set.geminiApiKey) {
+    primaryP = Promise.resolve({ error: "No Gemini API key set. Add one in Strategy \u2192 AI Settings." });
   } else {
-    primaryP = estimateWithClaude(fu.aiDesc, fu.aiPhoto, set.aiProvider, set.claudeApiKey);
+    primaryP = estimateWithGemini(fu.aiDesc, set.geminiApiKey, fu.aiPhoto);
   }
-  const comparePromise = doCompare
-    ? (set.geminiApiKey ? estimateWithGemini(fu.aiDesc, set.geminiApiKey) : Promise.resolve({ error: "No Gemini API key set. Add one in Strategy \u2192 AI Settings to enable comparison." }))
-    : Promise.resolve(null);
-
-  const results = await Promise.all([primaryP, comparePromise]);
-  const result = results[0];
-  const compareResult = results[1];
+  const result = await primaryP;
   fu.aiLoading = false;
   if (result.error) { fu.aiError = result.error; }
   else { fu.aiResults = result.data; fu.aiError = null; }
-  if (compareResult) {
-    if (compareResult.error) { fu.aiCompareError = compareResult.error; }
-    else { fu.aiCompareResults = compareResult.data; fu.aiCompareError = null; }
-  }
   rerender();
 };
 
@@ -6579,22 +6570,14 @@ actions.wizardAiEstimate = async function() {
   const fullDesc = parts.join(", ") + ": " + wiz.aiDesc;
 
   const set = state.settings;
-  const isClaudePrimary = set.aiProvider === "claude-haiku" || set.aiProvider === "claude-sonnet";
-  const doCompare = isClaudePrimary && set.compareWithGemini && !!set.geminiApiKey;
-
   let primaryP;
-  if (set.aiProvider === "gemini" && set.geminiApiKey) {
-    primaryP = estimateWithGemini(fullDesc, set.geminiApiKey);
-  } else if (!set.claudeApiKey) {
-    primaryP = Promise.resolve({ error: "No Claude API key set. Add one in Strategy \u2192 AI Settings." });
+  if (!set.geminiApiKey) {
+    primaryP = Promise.resolve({ error: "No Gemini API key set. Add one in Strategy \u2192 AI Settings." });
   } else {
-    primaryP = estimateWithClaude(fullDesc, null, set.aiProvider, set.claudeApiKey);
+    primaryP = estimateWithGemini(fullDesc, set.geminiApiKey);
   }
-  const comparePromise = doCompare ? estimateWithGemini(fullDesc, set.geminiApiKey) : Promise.resolve(null);
-
-  const results = await Promise.all([primaryP, comparePromise]);
-  const result = results[0];
-  const compareResult = results[1];
+  const result = await primaryP;
+  const compareResult = null;
   wiz.aiLoading = false;
   if (result.error) { wiz.aiError = result.error; rerender(); return; }
   if (!result.data || result.data.length === 0) { wiz.aiError = "No estimate returned."; rerender(); return; }
@@ -8529,43 +8512,14 @@ function renderAISection() {
   html += '</div>';
 
   if (set.aiEnabled) {
-    html += '<div style="margin-bottom:16px"><label class="label" style="margin-bottom:8px">AI Provider</label><div style="display:flex;flex-direction:column;gap:6px">';
-    [["claude-haiku","Claude Haiku","Fast, lower cost"],["claude-sonnet","Claude Sonnet","More accurate"],["gemini","Google Gemini","Backup provider"]].forEach(function(o) {
-      const active = set.aiProvider === o[0];
-      html += '<button data-action="setAiProvider" data-arg="' + o[0] + '" style="padding:12px 14px;border-radius:10px;cursor:pointer;text-align:left;background:' + (active ? C.primary+"22" : C.inputBg) + ';border:1px solid ' + (active ? C.primary+"44" : C.border) + ';color:' + C.text + '">' +
-        '<div style="font-weight:600;font-size:14px">' + o[1] + '</div><div style="color:' + C.textMut + ';font-size:12px">' + o[2] + '</div></button>';
-    });
-    html += '</div></div>';
+    html += '<div style="margin-bottom:16px"><label class="label" style="margin-bottom:8px">AI Provider</label>' +
+      '<div style="padding:12px 14px;border-radius:10px;text-align:left;background:' + C.primary + '22;border:1px solid ' + C.primary + '44;color:' + C.text + '">' +
+        '<div style="font-weight:600;font-size:14px">Gemini 4 Hydrogen (Medium)</div>' +
+        '<div style="color:' + C.textMut + ';font-size:12px">Used for food estimation, photo estimates, Describe a Meal, and Insights</div>' +
+      '</div></div>';
 
-    const isClaudePrimary = set.aiProvider === "claude-haiku" || set.aiProvider === "claude-sonnet";
-    const batchIsClaude = (set.batchAiProvider || "gemini") === "claude";
-
-    if (isClaudePrimary) {
-      html += '<div style="margin-bottom:16px;display:flex;justify-content:space-between;align-items:center;padding:12px 14px;background:' + C.inputBg + ';border-radius:10px;border:1px solid ' + C.border + '">' +
-        '<div><div style="font-size:14px">Compare with Gemini</div><div style="color:' + C.textMut + ';font-size:12px;margin-top:2px">Also query Gemini on every estimate, flag where the two disagree, and let you pick either one’s macros to log</div></div>' +
-        toggleSwitch(set.compareWithGemini, "toggleCompareGemini") +
-      '</div>';
-    }
-
-    html += '<div style="margin-bottom:16px"><label class="label" style="margin-bottom:8px">“Describe a Meal” Provider</label>' +
-      '<div class="row">' +
-      [["gemini", "Gemini"], ["claude", "Claude"]].map(function(o) {
-        const active = (set.batchAiProvider || "gemini") === o[0];
-        return '<button class="chip' + (active ? ' active' : '') + '" data-action="setBatchAiProvider" data-arg="' + o[0] + '" style="flex:1;text-align:center">' + o[1] + '</button>';
-      }).join('') +
-      '</div>' +
-      '<div style="color:' + C.textMut + ';font-size:11px;margin-top:4px">Which model identifies the items when you describe a whole meal in words on the Food tab.</div></div>';
-
-    // A key field renders whenever ANY enabled feature needs that key -- the estimator's
-    // provider choice, the Gemini comparison, or the describe-a-meal provider above.
-    if (isClaudePrimary || batchIsClaude) {
-      html += '<div style="margin-bottom:16px"><label class="label">Claude API Key</label>' + textInput({ value: set.claudeApiKey || "", type: "password", bind: "claudeApiKey", placeholder: "sk-ant-..." }) +
-        '<div style="color:' + C.textMut + ';font-size:11px;margin-top:4px">Get a key at console.anthropic.com. Stored only on this device.</div></div>';
-    }
-    if (set.aiProvider === "gemini" || (isClaudePrimary && set.compareWithGemini) || !batchIsClaude) {
-      html += '<div><label class="label">Gemini API Key</label>' + textInput({ value: set.geminiApiKey || "", type: "password", bind: "geminiApiKey", placeholder: "Enter your Google AI Studio API key" }) +
-        '<div style="color:' + C.textMut + ';font-size:11px;margin-top:4px">Get a free key at ai.google.dev' + (isClaudePrimary && set.compareWithGemini ? " — needed for the Gemini comparison" : "") + '</div></div>';
-    }
+    html += '<div><label class="label">Gemini API Key</label>' + textInput({ value: set.geminiApiKey || "", type: "password", bind: "geminiApiKey", placeholder: "Enter your Google AI Studio API key" }) +
+      '<div style="color:' + C.textMut + ';font-size:11px;margin-top:4px">Get a free key at ai.google.dev. Stored on this device and synced to your account.</div></div>';
   }
   // Not an AI key, but this is the screen where keys live. USDA powers the "Food databases"
   // search group and the wizard's lookups.
@@ -8575,10 +8529,7 @@ function renderAISection() {
   return card(html);
 }
 actions.toggleAiEnabled = function() { state.settings.aiEnabled = !state.settings.aiEnabled; saveSettings(); rerender(); };
-actions.toggleCompareGemini = function() { state.settings.compareWithGemini = !state.settings.compareWithGemini; saveSettings(); rerender(); };
-actions.setAiProvider = function(p) { state.settings.aiProvider = p; saveSettings(); rerender(); };
-actions.setBatchAiProvider = function(p) { state.settings.batchAiProvider = p === "claude" ? "claude" : "gemini"; saveSettings(); rerender(); };
-inputActions.claudeApiKey = function(v) { state.settings.claudeApiKey = v; saveSettings(); };
+actions.setAiProvider = function() { state.settings.aiProvider = "gemini"; saveSettings(); rerender(); };
 inputActions.geminiApiKey = function(v) { state.settings.geminiApiKey = v; saveSettings(); };
 inputActions.usdaApiKey = function(v) { state.settings.usdaApiKey = v.trim(); saveSettings(); };
 
@@ -9356,12 +9307,12 @@ function renderInsightsSection() {
   if (!anyLink) f += '<div style="color:' + C.textMut + ';font-size:13px;padding:4px 0">Log food on the days before your weigh-ins and this section links what you ate to what the scale did next morning.</div>';
   html += card(f);
 
-  // -- The Claude narrative (mechanics unchanged; it now also receives the computed stats) --
-  const hasKey = !!(state.settings.claudeApiKey || "").trim();
+  // -- The Gemini narrative (mechanics unchanged; it now also receives the computed stats) --
+  const hasKey = !!(state.settings.geminiApiKey || "").trim();
   const last = db.get("lastInsights", null);
-  let ai = '<h3 class="cardTitle" style="margin-bottom:4px">✨ Ask Claude</h3>' +
-    '<div style="color:' + C.textMut + ';font-size:12px;margin-bottom:12px">Sends a compact summary of your last 4 weeks — day totals, weigh-ins, trend, goal, most-logged foods, plus the statistics above — to Claude with your own API key, and asks for the story behind them: what moved your weight, your patterns, and what to eat today to hit your targets. Nothing is sent until you tap.</div>' +
-    (hasKey ? '' : '<div style="color:' + C.warning + ';font-size:12px;margin-bottom:12px">Add your Claude API key under AI Settings to use this.</div>') +
+  let ai = '<h3 class="cardTitle" style="margin-bottom:4px">✨ Ask Gemini</h3>' +
+    '<div style="color:' + C.textMut + ';font-size:12px;margin-bottom:12px">Sends a compact summary of your last 4 weeks — day totals, weigh-ins, trend, goal, most-logged foods, plus the statistics above — to Gemini 4 Hydrogen (Medium) with your own API key, and asks for the story behind them: what moved your weight, your patterns, and what to eat today to hit your targets. Nothing is sent until you tap.</div>' +
+    (hasKey ? '' : '<div style="color:' + C.warning + ';font-size:12px;margin-bottom:12px">Add your Gemini API key under AI Settings to use this.</div>') +
     btn({ label: su.insightsLoading ? "Thinking…" : "✨ Generate Insights", action: "generateInsights", full: true, disabled: su.insightsLoading || !hasKey }) +
     (su.insightsError ? '<div style="margin-top:10px;padding:10px 12px;background:' + C.danger + '15;border-radius:8px;color:' + C.danger + ';font-size:12px">' + esc(su.insightsError) + '</div>' : '');
   if (last && last.text) {
@@ -9377,30 +9328,15 @@ function renderInsightsSection() {
 actions.generateInsights = async function() {
   const su = strategyUi();
   if (su.insightsLoading) return;
-  const apiKey = (state.settings.claudeApiKey || "").trim();
-  if (!apiKey) { su.insightsError = "Add your Claude API key under AI Settings first."; rerender(); return; }
+  const apiKey = (state.settings.geminiApiKey || "").trim();
+  if (!apiKey) { su.insightsError = "Add your Gemini API key under AI Settings first."; rerender(); return; }
   su.insightsLoading = true;
   su.insightsError = null;
   rerender();
   try {
-    // Same model choice and headers as the AI food estimator.
-    const modelId = state.settings.aiProvider === "claude-sonnet" ? "claude-sonnet-5" : "claude-haiku-4-5-20251001";
-    const r = await fetch("https://api.anthropic.com/v1/messages", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-api-key": apiKey,
-        "anthropic-version": "2023-06-01",
-        "anthropic-dangerous-direct-browser-access": "true"
-      },
-      body: JSON.stringify({
-        model: modelId, max_tokens: 1500,
-        messages: [{ role: "user", content: INSIGHTS_PROMPT + "\n\nDATA:\n" + JSON.stringify(buildInsightsSummary()) }],
-      }),
-    });
-    const dd = await r.json();
-    if (dd.error) throw new Error(dd.error.message || "API error");
-    const text = (dd.content || []).map(function(i){ return i.text || ""; }).join("").trim();
+    const res = await geminiGenerateContent([{ text: INSIGHTS_PROMPT + "\n\nDATA:\n" + JSON.stringify(buildInsightsSummary()) }], apiKey);
+    if (res.error) throw new Error(res.error);
+    const text = (res.text || "").trim();
     if (!text) throw new Error("Empty response from the API");
     db.set("lastInsights", { text: text, date: todayStr(), at: new Date().toISOString() });
   } catch (e) {
@@ -9909,7 +9845,7 @@ document.addEventListener("visibilitychange", function() {
 // Covers actual navigation away/tab close, which visibilitychange doesn't always precede
 // (e.g. closing a background tab directly) -- a second, redundant flush is harmless since
 // flushPendingCloudSyncs() only acts on syncs that are still actually pending.
-window.addEventListener("pagehide", flushPendingCloudSyncs);
+window.addEventListener("pagehide", function() { flushDeferredDbSets(); flushPendingCloudSyncs(); });
 
 // Physical back button and edge-swipe-back gestures both fire popstate. Collapse exactly
 // one app-level level (see collapseOneNavLevel above) instead of letting the browser close
