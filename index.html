@@ -1569,7 +1569,7 @@ async function searchOpenFoodFacts(query) {
   try {
     const r = await fetch("https://world.openfoodfacts.org/cgi/search.pl?search_terms=" + encodeURIComponent(query) + "&search_simple=1&action=process&json=1&page_size=10");
     const d = await r.json();
-    return (d.products || []).filter(function(p){ return p.nutriments; }).map(function(p) {
+    return (d.products || []).filter(function(p){ return p.nutriments && (p.product_name || "").trim(); }).map(function(p) {
       const n = p.nutriments;
       const name = p.product_name || "Unknown";
       return {
