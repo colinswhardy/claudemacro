@@ -184,7 +184,7 @@ const WIZARD_TRIGGERS = {
 // Bump by 0.01 on every shipped change (see CLAUDE.md Deploy section) -- shown at the bottom of
 // Strategy > Data so Colin can glance at his phone and tell whether the latest push actually
 // landed there yet, rather than guessing from a possibly-stale service-worker cache.
-const APP_VERSION = "1.39";
+const APP_VERSION = "1.40";
 
 const SUPABASE_URL = "https://flwzhavwubgniepiwnqt.supabase.co";
 const SUPABASE_ANON_KEY = "sb_publishable_goCDpfYoolFIqfCVDUkXMw_10c2xGxb";
@@ -1841,7 +1841,7 @@ function showToast(message) {
 let navDepth = 0;
 function computeNavDepth() {
   const fu = state.ui.food;
-  if (state.tab === "food" && fu && (fu.scanningBarcode || fu.loggingRecipe || fu.recipeBuilder || fu.wizardType || fu.showAI || fu.manualEntry || fu.addingFood || fu.batchEntry)) return 2;
+  if (state.tab === "food" && fu && (fu.scanningBarcode || fu.liveSession || fu.loggingRecipe || fu.recipeBuilder || fu.wizardType || fu.showAI || fu.manualEntry || fu.addingFood || fu.batchEntry)) return 2;
   if (state.tab !== "dashboard") return 1;
   return 0;
 }
@@ -1859,6 +1859,7 @@ function collapseOneNavLevel() {
   const fu = state.ui.food;
   if (state.tab === "food" && fu) {
     if (fu.scanningBarcode) { stopBarcodeCamera(); fu.scanningBarcode = false; fu.scanTarget = null; fu.scanError = null; fu.scanManualCode = ""; fu.scanLoading = false; fu.scanNotFoundCode = null; return true; }
+    if (fu.liveSession) { stopLiveKitchenSession(); fu.liveSession = null; return true; }
     if (fu.loggingRecipe) { fu.loggingRecipe = null; return true; }
     if (fu.recipeBuilder) { fu.recipeBuilder = null; return true; }
     if (fu.wizardType) { fu.wizardType = null; fu.wizard = null; fu.wizardSuggestion = null; return true; }
@@ -1875,7 +1876,7 @@ function collapseOneNavLevel() {
     // resurrect) a batch screen the user has left -- same drop-stale rule as the wizard.
     if (fu.batchEntry) { fu.batchEntry = null; batchIdentifySeq++; batchSearchSeq++; return true; }
   }
-  if (state.tab !== "dashboard") { stopBarcodeCamera(); state.tab = "dashboard"; state.ui = {}; return true; }
+  if (state.tab !== "dashboard") { stopBarcodeCamera(); stopLiveKitchenSession(); state.tab = "dashboard"; state.ui = {}; return true; }
   return false;
 }
 // Call from a screen's own Cancel/Back/confirm action instead of clearing its flag directly,
@@ -1908,6 +1909,13 @@ function render() {
   if (barcodeStream && state.ui.food && state.ui.food.scanningBarcode) {
     const v = document.getElementById("barcodeVideo");
     if (v) v.srcObject = barcodeStream;
+  }
+  if (liveVideoStream && state.ui.food && state.ui.food.liveSession && state.ui.food.liveSession.useVideo) {
+    const lv = document.getElementById("liveScaleVideo");
+    if (lv && lv.srcObject !== liveVideoStream) {
+      lv.srcObject = liveVideoStream;
+      lv.play().catch(function(){});
+    }
   }
 }
 
@@ -2186,6 +2194,7 @@ function renderTabContent() {
 
 actions.setTab = function(tabName) {
   stopBarcodeCamera();
+  stopLiveKitchenSession();
   state.tab = tabName;
   state.ui = {}; // reset transient UI state on tab switch
   if (tabName === "food") pendingFocusId = "foodSearchInput";
@@ -2194,6 +2203,7 @@ actions.setTab = function(tabName) {
 actions.quickAddFood = function() { actions.setTab("food"); };
 actions.shiftDate = function(dirStr) {
   stopBarcodeCamera();
+  stopLiveKitchenSession();
   const dir = parseInt(dirStr, 10);
   const d = parseDateStr(state.date);
   d.setDate(d.getDate() + dir);
@@ -2203,6 +2213,7 @@ actions.shiftDate = function(dirStr) {
 };
 actions.goToday = function() {
   stopBarcodeCamera();
+  stopLiveKitchenSession();
   state.date = todayStr();
   state.ui = {};
   rerender();
@@ -2696,6 +2707,7 @@ function renderDashboard() {
     progressBar(totals.protein, t.proteinTarget, C.protein, "Protein", (set.showPlantProtein && totals.plantProtein > 0) ? "(" + Math.round(totals.plantProtein) + "g plant-based)" : "") +
     progressBar(totals.carbs, t.carbsTarget, C.carbs, "Carbs", totals.fiber > 0 ? "(" + Math.round(totals.fiber) + "g fiber)" : "") +
     progressBar(totals.fat, t.fatTarget, C.fat, "Fat") +
+    renderQuickWeighBlock(state.date) +
     renderDayBoostBlock(t.boost) +
     renderDashboardFeedBlock(state.date, t)
   );
@@ -2789,6 +2801,116 @@ function renderDashboardFeedBlock(dateStr, dayTargets) {
   html += '</div>';
   return html;
 }
+
+// ---- 1-Tap Weight Entry (shared seed & stepper math with the Weight tab) ----
+// Mirrors the Fitness Dashboard's 1-tap weigh-in flow: starts at the viewed day's weight
+// (or most recent logged weight <= viewed day, else latest overall, else unit default) and
+// lets Colin tap -0.5 / -0.1 / +0.1 / +0.5 to dial in today's reading and log in one tap.
+function latestLoggedWeightSeed(forDateStr) {
+  const refDate = forDateStr || state.date;
+  const direct = state.weights && state.weights[refDate];
+  if (direct && isFinite(parseFloat(direct.weight)) && parseFloat(direct.weight) > 0) {
+    return (Math.round(parseFloat(direct.weight) * 10) / 10).toFixed(1);
+  }
+  const dates = Object.keys(state.weights || {}).sort();
+  let pick = null;
+  for (let i = dates.length - 1; i >= 0; i--) {
+    const entry = state.weights[dates[i]];
+    const val = entry && parseFloat(entry.weight);
+    if (isFinite(val) && val > 0) {
+      if (dates[i] <= refDate) { pick = val; break; }
+      if (pick == null) pick = val;
+    }
+  }
+  if (pick != null) return (Math.round(pick * 10) / 10).toFixed(1);
+  return state.settings.weightUnit === "kg" ? "70.0" : "154.5";
+}
+
+function stepWeightValue(currentStr, delta, forDateStr) {
+  const parsed = parseFloat(currentStr);
+  const base = (isFinite(parsed) && parsed > 0) ? parsed : parseFloat(latestLoggedWeightSeed(forDateStr));
+  const next = Math.max(0.1, Math.round((base + delta) * 10) / 10);
+  return next.toFixed(1);
+}
+
+function renderWeightStepperControls(cfg) {
+  return '<div style="display:flex;align-items:center;gap:6px">' +
+    '<button class="chip" data-action="' + cfg.stepAction + '" data-arg="-0.5" style="padding:8px 10px;font-weight:700;font-variant-numeric:tabular-nums">−0.5</button>' +
+    '<button class="chip" data-action="' + cfg.stepAction + '" data-arg="-0.1" style="padding:8px 10px;font-weight:700;font-variant-numeric:tabular-nums">−0.1</button>' +
+    textInput({ id: cfg.inputId, value: cfg.value, type: "number", bind: cfg.bind, enter: cfg.enterAction, style: "flex:1;min-width:0;text-align:center;font-weight:700;font-size:16px;padding:8px 6px" }) +
+    '<button class="chip" data-action="' + cfg.stepAction + '" data-arg="0.1" style="padding:8px 10px;font-weight:700;font-variant-numeric:tabular-nums">+0.1</button>' +
+    '<button class="chip" data-action="' + cfg.stepAction + '" data-arg="0.5" style="padding:8px 10px;font-weight:700;font-variant-numeric:tabular-nums">+0.5</button>' +
+  '</div>';
+}
+
+function renderQuickWeighBlock(dateStr) {
+  const open = !!state.ui.quickWeighOpen;
+  const unit = state.settings.weightUnit || "lbs";
+  const logged = state.weights && state.weights[dateStr];
+  const seed = latestLoggedWeightSeed(dateStr);
+  const currentVal = (state.ui.quickWeighVal != null && state.ui.quickWeighVal !== "") ? state.ui.quickWeighVal : seed;
+  const chipLabel = logged
+    ? "✓ Weight: " + round1(logged.weight).toFixed(1) + " " + (logged.unit || unit)
+    : "⚖️ Weigh in · " + seed + " " + unit;
+
+  let html = '<div style="border-top:1px solid ' + C.border + ';margin-top:14px;padding-top:12px">';
+  html += '<button class="chip' + (logged ? " active" : "") + '" data-action="toggleQuickWeigh" style="width:100%;text-align:center">' +
+    esc(chipLabel) + (open ? " ▴" : " ▾") + '</button>';
+
+  if (open) {
+    const dayWord = dateStr === todayStr() ? "today’s" : dayLabel(dateStr) + "’s";
+    const valid = parseFloat(currentVal) > 0;
+    html += '<div style="margin-top:10px">' +
+      renderWeightStepperControls({
+        stepAction: "stepQuickWeight",
+        inputId: "quickWeighInput",
+        value: currentVal,
+        bind: "quickWeighInput",
+        enterAction: "saveQuickWeight",
+      }) +
+      '<div style="margin-top:8px">' +
+        btn({ id: "saveQuickWeightBtn", label: "Log " + dayWord + " weight (" + unit + ")", action: "saveQuickWeight", full: true, small: true, disabled: !valid }) +
+      '</div>' +
+    '</div>';
+  }
+  html += '</div>';
+  return html;
+}
+
+actions.toggleQuickWeigh = function() {
+  state.ui.quickWeighOpen = !state.ui.quickWeighOpen;
+  if (state.ui.quickWeighOpen) {
+    state.ui.quickWeighVal = latestLoggedWeightSeed(state.date);
+  }
+  rerender();
+};
+inputActions.quickWeighInput = function(val) {
+  state.ui.quickWeighVal = val;
+  const btnEl = document.getElementById("saveQuickWeightBtn");
+  if (btnEl) btnEl.disabled = !(parseFloat(val) > 0);
+};
+actions.stepQuickWeight = function(deltaStr) {
+  const delta = parseFloat(deltaStr) || 0;
+  const cur = (state.ui.quickWeighVal != null && state.ui.quickWeighVal !== "") ? state.ui.quickWeighVal : latestLoggedWeightSeed(state.date);
+  const next = stepWeightValue(cur, delta, state.date);
+  state.ui.quickWeighVal = next;
+  const inputEl = document.getElementById("quickWeighInput");
+  if (inputEl) inputEl.value = next;
+  const btnEl = document.getElementById("saveQuickWeightBtn");
+  if (btnEl) btnEl.disabled = !(parseFloat(next) > 0);
+};
+actions.saveQuickWeight = function() {
+  const raw = (state.ui.quickWeighVal != null && state.ui.quickWeighVal !== "") ? state.ui.quickWeighVal : latestLoggedWeightSeed(state.date);
+  const w = round1(parseFloat(raw));
+  if (!isFinite(w) || !(w > 0)) return;
+  const unit = state.settings.weightUnit || "lbs";
+  const stamp = new Date().toISOString();
+  state.weights[state.date] = { weight: w, unit: unit, timestamp: stamp, updatedAt: stamp };
+  saveWeights();
+  state.ui.quickWeighOpen = false;
+  showToast("✓ " + w.toFixed(1) + " " + unit + " logged");
+  rerender();
+};
 
 // Toggling and stepping are all BUTTONS (no text inputs), so plain rerender() per tap is safe
 // -- the no-rerender-on-keystroke rule only bites on typed fields.
@@ -3603,7 +3725,7 @@ actions.copyEntryCustomDate = function() {
 // FOOD TAB
 // ============================================================
 function foodUi() {
-  if (!state.ui.food) state.ui.food = { subTab: "search", query: "", results: [], historyResults: [], recipeResults: [], recipesQuery: "", searching: false, wizardType: null, wizardSuggestion: null, showAI: false, aiDesc: "", aiPhoto: null, aiLoading: false, aiResults: null, aiError: null, aiCompareResults: null, aiCompareError: null, addingFood: null, addWeight: "100", addServingBasis: null, addQty: "1", manualEntry: false, manual: { name:"", calories:"", protein:"", carbs:"", fat:"", fiber:"", weight:"100" }, wizard: null, scanningBarcode: false, scanTarget: null, scanManualCode: "", scanError: null, scanLoading: false, scanNotFoundCode: null, customBarcodeManual: { name: "", weight: "100", calories: "", protein: "", carbs: "", fat: "", fiber: "" }, recipeBuilder: null, loggingRecipe: null, loggingWeight: "100", historyQuery: "", favoritesQuery: "", confirmDeleteRecipeId: null, editingFoodId: null, foodEditSection: "macros", foodEditBaseInput: null, foodEditNameInput: null, foodEditBrandInput: null, foodEditAnimalOverrideInput: undefined, batchEntry: null };
+  if (!state.ui.food) state.ui.food = { subTab: "search", query: "", results: [], historyResults: [], recipeResults: [], recipesQuery: "", searching: false, wizardType: null, wizardSuggestion: null, showAI: false, aiDesc: "", aiPhoto: null, aiLoading: false, aiResults: null, aiError: null, aiCompareResults: null, aiCompareError: null, addingFood: null, addWeight: "100", addServingBasis: null, addQty: "1", manualEntry: false, manual: { name:"", calories:"", protein:"", carbs:"", fat:"", fiber:"", weight:"100" }, wizard: null, scanningBarcode: false, scanTarget: null, scanManualCode: "", scanError: null, scanLoading: false, scanNotFoundCode: null, customBarcodeManual: { name: "", weight: "100", calories: "", protein: "", carbs: "", fat: "", fiber: "" }, recipeBuilder: null, loggingRecipe: null, loggingWeight: "100", historyQuery: "", favoritesQuery: "", confirmDeleteRecipeId: null, editingFoodId: null, foodEditSection: "macros", foodEditBaseInput: null, foodEditNameInput: null, foodEditBrandInput: null, foodEditAnimalOverrideInput: undefined, batchEntry: null, liveSession: null };
   return state.ui.food;
 }
 
@@ -3621,6 +3743,7 @@ function detectWizard(q) {
 function renderFoodTab() {
   const fu = foodUi();
   if (fu.scanningBarcode) return renderBarcodeScanScreen(fu);
+  if (fu.liveSession) return renderLiveKitchenScreen(fu);
   if (fu.loggingRecipe) return renderLogRecipeScreen(fu);
   if (fu.recipeBuilder) return renderRecipeBuilderScreen(fu);
   if (fu.wizardType) return renderWizardScreen(fu);
@@ -3664,7 +3787,10 @@ function renderFoodTab() {
     if (state.settings.aiEnabled) html += btn({ label: "\u{1F4F8} Photo", action: "clickPhotoInput", rowItem: true, outline: true });
     html += '</div>';
     if (state.settings.aiEnabled) {
-      html += '<div style="margin:-8px 0 16px">' + btn({ label: "\u{1F4DD} Describe a meal in words", action: "openBatchEntry", full: true, outline: true }) + '</div>';
+      html += '<div class="row" style="margin:-8px 0 16px">' +
+        btn({ label: "\u{1F399}\uFE0F Live Voice / Scale", action: "openLiveKitchen", outline: true, extraStyle: "flex:1" }) +
+        btn({ label: "\u{1F4DD} Describe Meal", action: "openBatchEntry", outline: true, extraStyle: "flex:1" }) +
+      '</div>';
     }
 
     html += '<div id="foodResultsBlock">' + renderFoodResultsBlock(fu) + '</div>';
@@ -5997,6 +6123,670 @@ function renderBatchEntryScreen(fu) {
   return html;
 }
 
+// ---- Gemini Live 1 Kitchen Assistant (Voice-Only + Optional Scale Cam) ----
+// Real-time bidirectional voice (and optional 1 FPS kitchen-scale camera) over the v1beta
+// Live Interactions API (`gemini-live-1`, available on both Free and Paid tiers).
+//
+// Two modes, switchable before OR during a live call:
+//  - Voice Only (default): microphone only, zero camera tracks opened. Colin just talks through
+//    what he's eating ("250g Oikos yogurt and 100g sourdough") and Gemini stages each item live.
+//  - Voice + Scale Cam: opens the rear camera and streams 1 FPS scale-focused JPEG snapshots
+//    (<38 KiB raw bytes, safely inside the 48 KiB WebRTC SCTP DataChannel limit) via
+//    `input.video.append` so Gemini reads the digital scale display (including tare & delta math)
+//    while Colin narrates what food is on the scale.
+//
+// Data-integrity contract matches Describe a Meal verbatim: Gemini never invents macros. It
+// calls `stage_food_item` / `update_staged_item` with 1-based FOOD LIST match numbers + grams;
+// `normalizeBatchIdentifyResponse` + `buildBatchRows` resolve against Colin's own saved foods,
+// and tapping "Review & Add" hands the staged rows straight into `fu.batchEntry` where every
+// item is confirmed and logged through `batchAddItem`.
+const GEMINI_LIVE_MODEL = "gemini-live-1";
+const LIVE_VIDEO_FRAME_MS = 1000;
+const LIVE_VIDEO_MAX_BYTES = 38000;
+
+let genaiSdkPromise = null;
+let liveSessionSeq = 0;
+let liveActiveSession = null;
+let liveActiveTransport = null;
+let liveAudioStream = null;
+let liveVideoStream = null;
+let liveVideoTimer = null;
+let liveCaptureCanvas = null;
+
+function loadGenAiSdk() {
+  if (!genaiSdkPromise) {
+    genaiSdkPromise = import("https://esm.sh/@google/genai@latest").catch(function(err) {
+      genaiSdkPromise = null;
+      throw err;
+    });
+  }
+  return genaiSdkPromise;
+}
+
+function ensureLiveAudioElement() {
+  if (typeof document === "undefined" || !document.body) return null;
+  let el = document.getElementById("macrolog-live-audio");
+  if (!el) {
+    el = document.createElement("audio");
+    el.id = "macrolog-live-audio";
+    el.autoplay = true;
+    el.setAttribute("playsinline", "");
+    el.style.display = "none";
+    document.body.appendChild(el);
+  }
+  return el;
+}
+
+const LIVE_KITCHEN_TOOLS = [
+  {
+    type: "function",
+    name: "stage_food_item",
+    description: "Stages a food item onto the user's screen matched against their saved FOOD LIST, with weight in grams (read from the scale or spoken by the user). Call this immediately whenever the user names or weighs an item.",
+    parameters: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "The food item name spoken by the user (without weight)." },
+        grams: { type: "number", description: "Weight in grams (from the kitchen scale readout, delta since previous reading if untared, or spoken amount converted to grams). Use 0 if no weight is known yet." },
+        count: { type: "number", description: "Optional piece/serving count when no gram weight is given (e.g. 2 for '2 eggs')." },
+        matches: {
+          type: "array",
+          items: { type: "integer" },
+          description: "Up to 3 matching 1-based item numbers from FOOD LIST, best match first. Empty array [] if not in FOOD LIST."
+        },
+        scale_note: { type: "string", description: "Short note on how the weight was determined, e.g. 'Scale: 248g', 'Delta: 310g - 250g = 60g', or 'Spoken: 100g'." }
+      },
+      required: ["name"]
+    }
+  },
+  {
+    type: "function",
+    name: "update_staged_item",
+    description: "Updates the gram weight, matched FOOD LIST index, or removes a previously staged item when the user corrects themselves (e.g. 'actually make that 260 grams' or 'remove the butter').",
+    parameters: {
+      type: "object",
+      properties: {
+        row_number: { type: "integer", description: "1-based row number in the currently staged items list." },
+        new_grams: { type: "number", description: "Updated weight in grams, if changing the weight." },
+        new_match_index: { type: "integer", description: "Updated 1-based FOOD LIST number, if switching the food match." },
+        remove: { type: "boolean", description: "Set true to remove this staged item." }
+      },
+      required: ["row_number"]
+    }
+  }
+];
+
+function buildLiveKitchenSystemPrompt(indexFoods) {
+  let list = "";
+  indexFoods.forEach(function(x, i) {
+    list += (i + 1) + ". " + x.name + (x.brand ? " — " + x.brand : "") + (x.kind === "recipe" ? " (your recipe)" : "") + "\n";
+  });
+  return "You are Colin's fast, concise MacroLog kitchen assistant helping him log his meal by voice and (optionally) live video of his digital kitchen scale.\n\n" +
+    "RULES:\n" +
+    "1. Whenever Colin names a food (either speaking the weight/count OR placing it on the scale in video), immediately call `stage_food_item` so it appears on his screen.\n" +
+    "2. Match foods ONLY using valid 1-based numbers from FOOD LIST below (tolerating singular/plural, brand nicknames, or word order). Use `matches: []` if nothing in FOOD LIST plausibly matches — never invent numbers outside FOOD LIST.\n" +
+    "3. READING THE SCALE (when video frames are present):\n" +
+    "   - Wait until the digital numbers settle before reading.\n" +
+    "   - Track taring vs cumulative pouring: if the scale returned to 0 before the item, use the new reading directly; if Colin added an ingredient on top of the previous item without taring (e.g. scale moved from 250g to 310g), subtract to get the delta (60g) and note it in `scale_note`.\n" +
+    "   - Convert oz (* 28.35), lb (* 453.59), or ml (1:1 as grams) to grams.\n" +
+    "   - If glare or a bowl blocks the digits, briefly ask Colin to confirm the reading.\n" +
+    "4. VOICE-ONLY MODE (when no video frames are sent): rely on the weights or piece counts Colin speaks. If he names a food with no amount, ask 'How many grams?' unless he asks for his usual portion (pass grams: 0).\n" +
+    "5. Keep spoken replies ultra-short (under 10 words, e.g. 'Got it, 248g Oikos yogurt.'). Use `update_staged_item` if he corrects or removes an item.\n\n" +
+    "FOOD LIST:\n" + (list || "(empty)\n");
+}
+
+function handleLiveKitchenToolCall(ls, call) {
+  if (!ls || !call) return { error: "No active live session" };
+  const args = (call.arguments && typeof call.arguments === "object") ? call.arguments : {};
+  const indexFoods = ls.indexFoods || [];
+
+  if (call.name === "stage_food_item") {
+    const rawName = String(args.name || "").trim();
+    if (!rawName) return { error: "Missing food name" };
+    const grams = parseFloat(args.grams);
+    const count = parseFloat(args.count);
+    const phrase = rawName + (grams > 0 ? " (" + round1(grams) + "g)" : (count > 0 ? " (×" + count + ")" : ""));
+    const norm = normalizeBatchIdentifyResponse({
+      items: [{
+        text: phrase,
+        name: rawName,
+        grams: (isFinite(grams) && grams > 0) ? grams : null,
+        count: (!(grams > 0) && isFinite(count) && count > 0) ? count : null,
+        matches: Array.isArray(args.matches) ? args.matches : []
+      }]
+    }, indexFoods);
+    if (!norm || !norm.length) return { error: "Could not stage item" };
+    const built = buildBatchRows(norm);
+    const row = built[0];
+    if (args.scale_note) row.liveNote = String(args.scale_note).trim();
+    ls.stagedRows.push(row);
+    const food = row.candidates[row.selectedIdx] || null;
+    const kcal = food ? calcMacrosForWeight(food, parseFloat(row.grams) || 0).calories : null;
+    return {
+      status: "staged",
+      row_number: ls.stagedRows.length,
+      matched_food: food ? food.name : null,
+      grams: parseFloat(row.grams) || 0,
+      grams_source: row.gramsSource,
+      calories: kcal
+    };
+  }
+
+  if (call.name === "update_staged_item") {
+    const idx = parseInt(args.row_number, 10) - 1;
+    if (!(idx >= 0 && idx < ls.stagedRows.length)) {
+      return { error: "Invalid row_number (currently " + ls.stagedRows.length + " staged items)" };
+    }
+    if (args.remove) {
+      const removed = ls.stagedRows.splice(idx, 1)[0];
+      return { status: "removed", removed_name: removed ? removed.name : "" };
+    }
+    const row = ls.stagedRows[idx];
+    if (args.new_match_index != null) {
+      const fi = parseInt(args.new_match_index, 10) - 1;
+      if (fi >= 0 && fi < indexFoods.length) {
+        batchAdoptCandidate(row, indexFoods[fi].food);
+      }
+    }
+    if (args.new_grams != null && parseFloat(args.new_grams) > 0) {
+      row.grams = String(round1(parseFloat(args.new_grams)));
+      row.gramsSource = "stated";
+    }
+    const food = row.candidates[row.selectedIdx] || null;
+    const kcal = food ? calcMacrosForWeight(food, parseFloat(row.grams) || 0).calories : null;
+    return {
+      status: "updated",
+      row_number: idx + 1,
+      matched_food: food ? food.name : null,
+      grams: parseFloat(row.grams) || 0,
+      calories: kcal
+    };
+  }
+
+  return { error: "Unknown tool: " + call.name };
+}
+
+function stopLiveVideoCapture() {
+  if (liveVideoTimer) { clearInterval(liveVideoTimer); liveVideoTimer = null; }
+  if (liveVideoStream) {
+    try { liveVideoStream.getTracks().forEach(function(t){ t.stop(); }); } catch (_) {}
+    liveVideoStream = null;
+  }
+  if (typeof document !== "undefined") {
+    const v = document.getElementById("liveScaleVideo");
+    if (v) v.srcObject = null;
+  }
+}
+
+function stopLiveKitchenSession() {
+  liveSessionSeq++;
+  stopLiveVideoCapture();
+  if (liveAudioStream) {
+    try { liveAudioStream.getTracks().forEach(function(t){ t.stop(); }); } catch (_) {}
+    liveAudioStream = null;
+  }
+  const sess = liveActiveSession;
+  liveActiveSession = null;
+  liveActiveTransport = null;
+  if (sess) {
+    try {
+      if (typeof sess.complete === "function") sess.complete().catch(function(){});
+      else if (typeof sess.detach === "function") sess.detach();
+    } catch (_) {}
+  }
+  if (typeof document !== "undefined") {
+    const a = document.getElementById("macrolog-live-audio");
+    if (a) { try { a.pause(); a.srcObject = null; } catch (_) {} }
+  }
+}
+
+function captureScaleFrameBase64(videoEl, zoom2x) {
+  if (!videoEl || !(videoEl.videoWidth > 0) || !(videoEl.videoHeight > 0)) return null;
+  if (!liveCaptureCanvas && typeof document !== "undefined") {
+    liveCaptureCanvas = document.createElement("canvas");
+  }
+  if (!liveCaptureCanvas) return null;
+  const vw = videoEl.videoWidth, vh = videoEl.videoHeight;
+  const sx = zoom2x ? Math.round(vw * 0.25) : 0;
+  const sy = zoom2x ? Math.round(vh * 0.25) : 0;
+  const sw = zoom2x ? Math.round(vw * 0.5) : vw;
+  const sh = zoom2x ? Math.round(vh * 0.5) : vh;
+  const outW = 640;
+  const outH = Math.max(240, Math.round(outW * (sh / Math.max(1, sw))));
+  liveCaptureCanvas.width = outW;
+  liveCaptureCanvas.height = outH;
+  const ctx = liveCaptureCanvas.getContext("2d");
+  ctx.drawImage(videoEl, sx, sy, sw, sh, 0, 0, outW, outH);
+
+  const qualities = [0.66, 0.5, 0.36];
+  for (let i = 0; i < qualities.length; i++) {
+    const url = liveCaptureCanvas.toDataURL("image/jpeg", qualities[i]);
+    const comma = url.indexOf(",");
+    if (comma < 0) continue;
+    const b64 = url.slice(comma + 1);
+    const approxBytes = Math.floor(b64.length * 0.75);
+    if (approxBytes <= LIVE_VIDEO_MAX_BYTES || i === qualities.length - 1) return b64;
+  }
+  return null;
+}
+
+async function startLiveVideoCapture(mySeq) {
+  stopLiveVideoCapture();
+  const fu = foodUi();
+  const ls = fu.liveSession;
+  if (!ls || !ls.useVideo) return;
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: "environment" }, width: { ideal: 960 }, height: { ideal: 540 } },
+      audio: false,
+    });
+    if (mySeq !== liveSessionSeq || !foodUi().liveSession || !foodUi().liveSession.useVideo) {
+      stream.getTracks().forEach(function(t){ t.stop(); });
+      return;
+    }
+    liveVideoStream = stream;
+    const v = document.getElementById("liveScaleVideo");
+    if (v) { v.srcObject = stream; v.play().catch(function(){}); }
+
+    liveVideoTimer = setInterval(function() {
+      if (mySeq !== liveSessionSeq || !liveActiveSession) return;
+      const curLs = foodUi().liveSession;
+      if (!curLs || !curLs.useVideo || curLs.status !== "live") return;
+      const videoEl = document.getElementById("liveScaleVideo");
+      if (videoEl && videoEl.srcObject !== liveVideoStream && liveVideoStream) {
+        videoEl.srcObject = liveVideoStream;
+        videoEl.play().catch(function(){});
+      }
+      const b64 = captureScaleFrameBase64(videoEl, !!curLs.zoomScale);
+      if (!b64) return;
+      try {
+        Promise.resolve(liveActiveSession.send({ event_type: "input.video.append", data: b64 })).catch(function(){});
+      } catch (_) {}
+    }, LIVE_VIDEO_FRAME_MS);
+  } catch (e) {
+    ls.useVideo = false;
+    ls.cameraWarning = "Couldn’t access camera (" + ((e && e.message) || "permission denied") + ") — continuing in Voice-Only mode.";
+    rerender();
+  }
+}
+
+function renderLiveTranscriptHtml(ls) {
+  const lines = ls.captions || [];
+  if (!lines.length) {
+    return '<div style="color:' + C.textMut + ';font-size:12px">' +
+      (ls.status === "live"
+        ? (ls.useVideo ? "Listening & watching the scale… Say what you’re weighing (e.g. “Oikos yogurt” or “sourdough”)." : "Listening… Tell Gemini what you’re having (e.g. “250 grams of Oikos yogurt and 2 eggs”).")
+        : "Captions appear here once connected.") +
+      '</div>';
+  }
+  return lines.slice(-4).map(function(c) {
+    const isUser = c.source === "user";
+    return '<div style="font-size:12px;margin-bottom:4px;line-height:1.4">' +
+      '<span style="font-weight:700;color:' + (isUser ? C.primary : C.success) + '">' + (isUser ? "You: " : "Gemini: ") + '</span>' +
+      '<span style="color:' + (c.final ? C.text : C.textSec) + '">' + esc(c.text) + '</span>' +
+    '</div>';
+  }).join("");
+}
+
+function renderLiveStagedHtml(ls) {
+  const rows = ls.stagedRows || [];
+  if (!rows.length) {
+    return '<div style="color:' + C.textMut + ';font-size:13px;text-align:center;padding:12px 0">No items staged yet — items appear here automatically as you speak.</div>';
+  }
+  let totalKcal = 0;
+  let listHtml = "";
+  rows.forEach(function(row, i) {
+    const food = row.candidates[row.selectedIdx] || null;
+    const g = parseFloat(row.grams) || 0;
+    const m = food ? calcMacrosForWeight(food, g) : null;
+    if (m) totalKcal += m.calories;
+    listHtml += '<div style="display:flex;justify-content:space-between;align-items:center;padding:8px 10px;background:' + C.inputBg + ';border:1px solid ' + C.border + ';border-radius:8px;margin-bottom:6px;gap:8px">' +
+      '<div style="flex:1;min-width:0">' +
+        '<div style="font-size:14px;font-weight:600;color:' + C.text + ';overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + (i + 1) + '. ' + esc(food ? food.name : row.name) + '</div>' +
+        '<div style="font-size:11px;color:' + (food ? C.textMut : C.warning) + '">' +
+          esc(round1(g) + "g") +
+          (row.liveNote ? " · " + esc(row.liveNote) : "") +
+          (food ? " · P " + m.protein + "g · C " + m.carbs + "g · F " + m.fat + "g" : " · unmatched (pick on review)") +
+        '</div>' +
+      '</div>' +
+      '<div style="display:flex;align-items:center;gap:8px">' +
+        (m ? '<span style="color:' + C.calories + ';font-weight:700;font-size:14px;white-space:nowrap">' + m.calories + ' kcal</span>' : '') +
+        '<button class="chip" data-action="liveRemoveStaged" data-arg="' + i + '" style="padding:4px 8px;font-size:11px">✕</button>' +
+      '</div>' +
+    '</div>';
+  });
+  return '<div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:8px">' +
+      '<span style="font-size:12px;font-weight:600;color:' + C.textSec + '">' + rows.length + ' item' + (rows.length === 1 ? "" : "s") + ' staged</span>' +
+      '<span style="font-size:13px;font-weight:700;color:' + C.calories + '">' + Math.round(totalKcal).toLocaleString() + ' kcal</span>' +
+    '</div>' + listHtml;
+}
+
+function patchLiveDom() {
+  if (typeof document === "undefined") return;
+  const ls = foodUi().liveSession;
+  if (!ls) return;
+  const tb = document.getElementById("liveTranscriptBlock");
+  if (tb) tb.innerHTML = renderLiveTranscriptHtml(ls);
+  const sb = document.getElementById("liveStagedBlock");
+  if (sb) sb.innerHTML = renderLiveStagedHtml(ls);
+  const revBtn = document.getElementById("liveReviewBtn");
+  if (revBtn) {
+    const n = (ls.stagedRows || []).length;
+    revBtn.disabled = n === 0;
+    revBtn.textContent = n > 0 ? "Review & Add (" + n + ") →" : "Review & Add →";
+  }
+}
+
+function updateLiveCaption(ls, ev) {
+  if (!ls || !ev) return;
+  const id = ev.transcript_id || (ev.source + "_cur");
+  const src = ev.source === "user" ? "user" : "model";
+  let entry = null;
+  for (let i = ls.captions.length - 1; i >= 0; i--) {
+    if (ls.captions[i].id === id && ls.captions[i].source === src) { entry = ls.captions[i]; break; }
+  }
+  if (!entry) {
+    entry = { id: id, source: src, text: "", final: false };
+    ls.captions.push(entry);
+    if (ls.captions.length > 12) ls.captions.shift();
+  }
+  if (typeof ev.text === "string" && ev.text) {
+    if (ev.event_type === "output.transcript.delta" && ev.transcription_type !== "final") {
+      entry.text += ev.text;
+    } else {
+      entry.text = ev.text;
+    }
+  }
+  if (ev.transcription_type === "final" || ev.event_type === "output.transcript.stop") {
+    entry.final = true;
+  }
+}
+
+function renderLiveKitchenScreen(fu) {
+  const ls = fu.liveSession;
+  const isLive = ls.status === "live";
+  const isConnecting = ls.status === "connecting";
+  const statusColor = isLive ? C.success : (isConnecting ? C.warning : C.textMut);
+  const statusText = isLive ? (ls.muted ? "Muted" : "Live · gemini-live-1") : (isConnecting ? "Connecting…" : "Ready");
+
+  let html = '<button class="backBtn" data-action="closeLiveKitchen">← Back</button>';
+
+  let top = '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">' +
+      '<h3 class="cardTitle" style="margin:0">\u{1F399}\uFE0F Live Kitchen Assistant</h3>' +
+      '<span style="font-size:11px;font-weight:700;padding:3px 9px;border-radius:12px;background:' + statusColor + '22;color:' + statusColor + ';border:1px solid ' + statusColor + '44">' + esc(statusText) + '</span>' +
+    '</div>' +
+    '<div style="color:' + C.textMut + ';font-size:12px;margin-bottom:12px">Talk naturally to log your meal, or turn on Scale Cam so Gemini reads the gram weights straight off your kitchen scale while you narrate.</div>';
+
+  // Voice-Only vs Voice + Scale Cam mode selector (works both pre-call and mid-call!)
+  top += '<div class="row" style="margin-bottom:12px">' +
+    '<button class="chip' + (!ls.useVideo ? ' active' : '') + '" data-action="setLiveVideoMode" data-arg="off" style="flex:1;text-align:center">\u{1F399}\uFE0F Voice Only</button>' +
+    '<button class="chip' + (ls.useVideo ? ' active' : '') + '" data-action="setLiveVideoMode" data-arg="on" style="flex:1;text-align:center">\u{1F4F9} Voice + Scale Cam</button>' +
+  '</div>';
+
+  if (ls.useVideo) {
+    top += '<div style="position:relative;border-radius:12px;overflow:hidden;background:#000;margin-bottom:12px;aspect-ratio:16/9;border:1px solid ' + C.border + '">' +
+      '<video id="liveScaleVideo" autoplay playsinline muted style="width:100%;height:100%;object-fit:cover;' + (ls.zoomScale ? 'transform:scale(2);transform-origin:center center;' : '') + '"></video>' +
+      '<div style="position:absolute;inset:22% 18%;border:1.5px dashed rgba(59,130,246,0.75);border-radius:10px;pointer-events:none;display:flex;align-items:flex-end;justify-content:center;padding-bottom:4px">' +
+        '<span style="background:rgba(15,18,32,0.75);color:#E2E8F0;font-size:10px;padding:2px 8px;border-radius:6px">Aim at scale readout &amp; food</span>' +
+      '</div>' +
+      '<button class="chip' + (ls.zoomScale ? ' active' : '') + '" data-action="toggleLiveScaleZoom" style="position:absolute;top:8px;right:8px;padding:5px 10px;font-size:11px;background:rgba(15,18,32,0.85)">\u{1F50D} 2× Zoom</button>' +
+    '</div>';
+  }
+
+  if (ls.cameraWarning) {
+    top += '<div style="margin-bottom:10px;padding:8px 10px;background:' + C.warning + '15;border-radius:8px;color:' + C.warning + ';font-size:12px">' + esc(ls.cameraWarning) + '</div>';
+  }
+  if (ls.error) {
+    top += '<div style="margin-bottom:10px;padding:10px 12px;background:' + C.danger + '15;border-radius:8px;color:' + C.danger + ';font-size:12px">' + esc(ls.error) + '</div>';
+  }
+
+  if (!isLive && !isConnecting) {
+    top += btn({ label: ls.useVideo ? "\u{1F4F9} Start Live Voice + Scale Cam" : "\u{1F399}\uFE0F Start Live Voice Session", action: "startLiveKitchen", full: true });
+  } else {
+    top += '<div class="row">' +
+      btn({ label: ls.muted ? "\u{1F507} Unmute Mic" : "\u{1F399}\uFE0F Mute Mic", action: "toggleLiveMute", outline: true, extraStyle: "flex:1", disabled: isConnecting }) +
+      btn({ label: "\u23F9 Stop Session", action: "stopLiveKitchen", color: "danger", outline: true, extraStyle: "flex:1" }) +
+    '</div>';
+  }
+
+  top += '<div id="liveTranscriptBlock" style="margin-top:12px;padding:10px 12px;background:' + C.inputBg + ';border-radius:10px;min-height:48px">' +
+    renderLiveTranscriptHtml(ls) +
+  '</div>';
+  html += card(top);
+
+  const count = (ls.stagedRows || []).length;
+  html += card(
+    '<h3 class="cardTitle" style="margin-bottom:10px">Staged Meal Items</h3>' +
+    '<div id="liveStagedBlock">' + renderLiveStagedHtml(ls) + '</div>' +
+    '<div class="row" style="margin-top:12px">' +
+      btn({ id: "liveReviewBtn", label: count > 0 ? "Review & Add (" + count + ") →" : "Review & Add →", action: "finishLiveToReview", full: true, disabled: count === 0 }) +
+    '</div>'
+  );
+  return html;
+}
+
+actions.openLiveKitchen = function() {
+  stopBarcodeCamera();
+  stopLiveKitchenSession();
+  const fu = foodUi();
+  fu.liveSession = {
+    status: "idle", // "idle" | "connecting" | "live"
+    useVideo: false, // Voice-Only by default; user can tap Voice + Scale Cam anytime
+    zoomScale: false,
+    muted: false,
+    error: null,
+    cameraWarning: null,
+    captions: [],
+    stagedRows: [],
+    indexFoods: batchFoodIndex(),
+  };
+  rerender();
+};
+
+actions.closeLiveKitchen = function() {
+  stopLiveKitchenSession();
+  stepBackOneLevel();
+};
+
+actions.setLiveVideoMode = async function(modeStr) {
+  const ls = foodUi().liveSession;
+  if (!ls) return;
+  const wantVideo = modeStr === "on";
+  if (ls.useVideo === wantVideo) return;
+  ls.useVideo = wantVideo;
+  ls.cameraWarning = null;
+  rerender();
+  if (ls.status === "live" || ls.status === "connecting") {
+    if (wantVideo) await startLiveVideoCapture(liveSessionSeq);
+    else stopLiveVideoCapture();
+  }
+};
+
+actions.toggleLiveScaleZoom = function() {
+  const ls = foodUi().liveSession;
+  if (!ls) return;
+  ls.zoomScale = !ls.zoomScale;
+  rerender();
+};
+
+actions.toggleLiveMute = function() {
+  const ls = foodUi().liveSession;
+  if (!ls) return;
+  ls.muted = !ls.muted;
+  if (liveActiveTransport && typeof liveActiveTransport.setAudioEnabled === "function") {
+    try { liveActiveTransport.setAudioEnabled(!ls.muted); } catch (_) {}
+  } else if (liveAudioStream) {
+    liveAudioStream.getAudioTracks().forEach(function(t){ t.enabled = !ls.muted; });
+  }
+  rerender();
+};
+
+actions.liveRemoveStaged = function(idxStr) {
+  const ls = foodUi().liveSession;
+  if (!ls || !ls.stagedRows) return;
+  const idx = parseInt(idxStr, 10);
+  if (idx >= 0 && idx < ls.stagedRows.length) {
+    ls.stagedRows.splice(idx, 1);
+    patchLiveDom();
+  }
+};
+
+actions.stopLiveKitchen = function() {
+  const ls = foodUi().liveSession;
+  stopLiveKitchenSession();
+  if (ls) { ls.status = "idle"; ls.muted = false; rerender(); }
+};
+
+actions.finishLiveToReview = function() {
+  const fu = foodUi();
+  const ls = fu.liveSession;
+  if (!ls || !ls.stagedRows || !ls.stagedRows.length) return;
+  const rows = ls.stagedRows.slice();
+  const summary = rows.map(function(r){ return r.phrase || r.name; }).join(", ");
+  stopLiveKitchenSession();
+  // Lateral swap at nav depth 2 (liveSession -> batchEntry), keeping Back button depth clean.
+  fu.liveSession = null;
+  fu.batchEntry = { text: summary, loading: false, error: null, items: rows, search: null };
+  rerender();
+};
+
+actions.startLiveKitchen = async function() {
+  const fu = foodUi();
+  const ls = fu.liveSession;
+  if (!ls || ls.status === "connecting" || ls.status === "live") return;
+  const key = (state.settings.geminiApiKey || "").trim();
+  if (!key) {
+    ls.error = "Add your Gemini API key under Strategy → AI Settings first.";
+    rerender();
+    return;
+  }
+  if (typeof navigator === "undefined" || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    ls.error = "Microphone/camera access isn’t available in this browser.";
+    rerender();
+    return;
+  }
+
+  stopLiveKitchenSession();
+  const mySeq = ++liveSessionSeq;
+  ls.status = "connecting";
+  ls.error = null;
+  ls.cameraWarning = null;
+  ls.indexFoods = batchFoodIndex();
+  rerender();
+
+  try {
+    const audioStream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      video: false,
+    });
+    if (mySeq !== liveSessionSeq || foodUi().liveSession !== ls) {
+      audioStream.getTracks().forEach(function(t){ t.stop(); });
+      return;
+    }
+    liveAudioStream = audioStream;
+
+    const sdk = await loadGenAiSdk();
+    if (mySeq !== liveSessionSeq || foodUi().liveSession !== ls) { stopLiveKitchenSession(); return; }
+    const GoogleGenAI = sdk.GoogleGenAI;
+    const InteractionWebRTCTransport = sdk.InteractionWebRTCTransport;
+    if (!GoogleGenAI || !InteractionWebRTCTransport) {
+      throw new Error("Live WebRTC transport unavailable in loaded Gemini SDK.");
+    }
+
+    const serverAi = new GoogleGenAI({ apiKey: key, apiVersion: "v1beta", httpOptions: { apiVersion: "v1beta" } });
+    const interaction = await serverAi.interactions.create({
+      model: GEMINI_LIVE_MODEL,
+      store: false,
+      system_instruction: buildLiveKitchenSystemPrompt(ls.indexFoods),
+      tools: LIVE_KITCHEN_TOOLS,
+      generation_config: {
+        thinking_level: "low",
+        speech_config: [{ voice: "Fola", language: "en-US" }],
+      },
+      api_version: "v1beta",
+    });
+    if (mySeq !== liveSessionSeq || foodUi().liveSession !== ls) { stopLiveKitchenSession(); return; }
+
+    let connectAi = serverAi;
+    try {
+      if (serverAi.interactions.authTokens && typeof serverAi.interactions.authTokens.create === "function") {
+        const tok = await serverAi.interactions.authTokens.create(interaction.id, { api_version: "v1beta" });
+        if (tok && tok.auth_token) {
+          connectAi = new GoogleGenAI({ apiKey: tok.auth_token, apiVersion: "v1beta", httpOptions: { apiVersion: "v1beta" } });
+        }
+      }
+    } catch (_) {}
+
+    const audioEl = ensureLiveAudioElement();
+    const attachAndConsume = async function() {
+      const transport = new InteractionWebRTCTransport({ mediaStream: liveAudioStream, audioElement: audioEl });
+      const session = await connectAi.interactions.connect(
+        interaction.id,
+        { transport: transport, api_version: "v1beta" },
+        { timeout_ms: 30000 }
+      );
+      if (mySeq !== liveSessionSeq || foodUi().liveSession !== ls) {
+        try { session.detach(); } catch (_) {}
+        return;
+      }
+      liveActiveTransport = transport;
+      liveActiveSession = session;
+      if (ls.muted && typeof transport.setAudioEnabled === "function") {
+        try { transport.setAudioEnabled(false); } catch (_) {}
+      }
+      ls.status = "live";
+      rerender();
+      if (ls.useVideo) await startLiveVideoCapture(mySeq);
+
+      for await (const ev of session.receive()) {
+        if (mySeq !== liveSessionSeq || foodUi().liveSession !== ls) break;
+        if (!ev || !ev.event_type) continue;
+
+        if (ev.event_type === "interaction.requires_reconnection") {
+          try { session.detach(); } catch (_) {}
+          if (mySeq === liveSessionSeq && foodUi().liveSession === ls) {
+            await attachAndConsume();
+          }
+          return;
+        }
+        if (ev.event_type.indexOf("output.transcript.") === 0) {
+          updateLiveCaption(ls, ev);
+          patchLiveDom();
+        } else if (ev.event_type === "function_call") {
+          const toolOut = handleLiveKitchenToolCall(ls, ev);
+          patchLiveDom();
+          try {
+            await session.send({
+              event_type: "function_result",
+              call_id: ev.call_id,
+              name: ev.name,
+              is_error: !!toolOut.error,
+              result: toolOut,
+            });
+          } catch (_) {}
+        } else if (ev.event_type === "error") {
+          ls.error = (ev.error && (ev.error.message || ev.error.code)) || "Live session error";
+          rerender();
+        } else if (ev.event_type === "interaction.completed" || ev.event_type === "interaction.cancelled") {
+          break;
+        }
+      }
+    };
+
+    await attachAndConsume();
+    if (mySeq === liveSessionSeq && foodUi().liveSession === ls) {
+      stopLiveKitchenSession();
+      ls.status = "idle";
+      rerender();
+    }
+  } catch (e) {
+    if (mySeq !== liveSessionSeq) return;
+    stopLiveKitchenSession();
+    ls.status = "idle";
+    ls.error = (e && e.message) ? e.message : String(e);
+    rerender();
+  }
+};
+
 // ---- Manual entry ----
 function renderManualEntryScreen(fu) {
   const m = fu.manual;
@@ -6636,13 +7426,21 @@ function renderWeightTab() {
   const todayWeight = state.weights[state.date];
   const unit = set.weightUnit || "lbs";
 
+  const seedWeight = latestLoggedWeightSeed(state.date);
+  const dispInput = (wu.input != null && wu.input !== "") ? wu.input : seedWeight;
+
   let html = card(
     '<h3 class="cardTitle" style="margin-bottom:4px">Log Weight</h3>' +
-    '<div style="color:' + C.textMut + ';font-size:13px;margin-bottom:16px">' + (todayWeight ? "Logged: " + todayWeight.weight + " " + todayWeight.unit : "No weight logged today") + '</div>' +
-    '<div class="row" style="align-items:center">' +
-      textInput({ id: "weightLogInput", value: wu.input, type: "number", placeholder: todayWeight ? String(todayWeight.weight) : "Enter weight", bind: "weightInput", enter: "logWeight", style: "flex:1" }) +
-      '<span style="color:' + C.textMut + ';font-size:14px;align-self:center;min-width:24px">' + unit + '</span>' +
-      btn({ label: "Log", action: "logWeight" }) +
+    '<div style="color:' + C.textMut + ';font-size:13px;margin-bottom:12px">' + (todayWeight ? "Logged: " + todayWeight.weight + " " + todayWeight.unit : "Tap −/+ from your last weigh-in (" + seedWeight + " " + unit + ") or type directly") + '</div>' +
+    renderWeightStepperControls({
+      stepAction: "stepWeightTab",
+      inputId: "weightLogInput",
+      value: dispInput,
+      bind: "weightInput",
+      enterAction: "logWeight",
+    }) +
+    '<div style="margin-top:10px">' +
+      btn({ label: "Log Weight (" + unit + ")", action: "logWeight", full: true }) +
     '</div>' +
     (todayWeight ? '<div style="margin-top:10px;padding:8px 12px;background:' + C.success + '15;border-radius:8px;display:flex;align-items:center;gap:6px"><span style="color:' + C.success + '">\u2713</span><span style="color:' + C.success + ';font-size:13px">Logged for today: ' + todayWeight.weight + ' ' + todayWeight.unit + '</span></div>' : '')
   );
@@ -7253,13 +8051,26 @@ actions.clearStartPoint = function() {
   rerender();
 };
 
+actions.stepWeightTab = function(deltaStr) {
+  const wu = weightUi();
+  const delta = parseFloat(deltaStr) || 0;
+  const cur = (wu.input != null && wu.input !== "") ? wu.input : latestLoggedWeightSeed(state.date);
+  const next = stepWeightValue(cur, delta, state.date);
+  wu.input = next;
+  const el = document.getElementById("weightLogInput");
+  if (el) el.value = next;
+};
+
 actions.logWeight = function() {
   const wu = weightUi();
-  const w = parseFloat(wu.input);
+  const raw = (wu.input != null && wu.input !== "") ? wu.input : latestLoggedWeightSeed(state.date);
+  const w = round1(parseFloat(raw));
   if (!w || w <= 0) return;
-  state.weights[state.date] = { weight: w, unit: state.settings.weightUnit, timestamp: new Date().toISOString(), updatedAt: new Date().toISOString() };
+  const stamp = new Date().toISOString();
+  state.weights[state.date] = { weight: w, unit: state.settings.weightUnit, timestamp: stamp, updatedAt: stamp };
   saveWeights();
   wu.input = "";
+  showToast("✓ " + w.toFixed(1) + " " + (state.settings.weightUnit || "lbs") + " logged");
   rerender();
 };
 
@@ -9806,6 +10617,7 @@ document.addEventListener("visibilitychange", function() {
   } else {
     if (hiddenSinceMs && (Date.now() - hiddenSinceMs) > 10 * 60 * 1000) {
       stopBarcodeCamera();
+      stopLiveKitchenSession();
       state.tab = "dashboard";
       state.date = todayStr();
       state.ui = {};
@@ -9817,7 +10629,7 @@ document.addEventListener("visibilitychange", function() {
 // Covers actual navigation away/tab close, which visibilitychange doesn't always precede
 // (e.g. closing a background tab directly) -- a second, redundant flush is harmless since
 // flushPendingCloudSyncs() only acts on syncs that are still actually pending.
-window.addEventListener("pagehide", function() { flushDeferredDbSets(); flushPendingCloudSyncs(); });
+window.addEventListener("pagehide", function() { stopLiveKitchenSession(); flushDeferredDbSets(); flushPendingCloudSyncs(); });
 
 // Physical back button and edge-swipe-back gestures both fire popstate. Collapse exactly
 // one app-level level (see collapseOneNavLevel above) instead of letting the browser close

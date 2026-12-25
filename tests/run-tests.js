@@ -192,6 +192,9 @@ const exportLine =
   "renderWeightChart: renderWeightChart, renderManualEntryScreen: renderManualEntryScreen, " +
   "flattenRecipesForSync: flattenRecipesForSync, " +
   "PERSISTED_COLLECTIONS: PERSISTED_COLLECTIONS, NON_BACKED_UP_KEYS: NON_BACKED_UP_KEYS, " +
+  "latestLoggedWeightSeed: latestLoggedWeightSeed, stepWeightValue: stepWeightValue, renderQuickWeighBlock: renderQuickWeighBlock, " +
+  "handleLiveKitchenToolCall: handleLiveKitchenToolCall, buildLiveKitchenSystemPrompt: buildLiveKitchenSystemPrompt, " +
+  "renderLiveKitchenScreen: renderLiveKitchenScreen, stopLiveKitchenSession: stopLiveKitchenSession, " +
   "changeActions: changeActions, " +
   "inputActions: inputActions, actions: actions, state: state, DEFAULT_SETTINGS: DEFAULT_SETTINGS };\n";
 
@@ -5353,6 +5356,131 @@ test("the feed is SHADOW MODE: it never moves the day's actual targets", functio
   M.state.foodLogs = {}; M.state.weights = {}; M.state.targetHistory = {};
   Object.assign(M.state.settings, coachPrevSettings);
   M.syncTargetBaseline();
+
+  // ==== 1-tap weight entry (Dashboard + Weight tab stepper) ====
+  test("latestLoggedWeightSeed & stepWeightValue: seeds from last weigh-in and steps cleanly by ±0.1 / ±0.5", function () {
+    M.state.weights = {};
+    M.state.date = "2026-12-25";
+    M.state.settings.weightUnit = "lbs";
+    assertEqual(M.latestLoggedWeightSeed("2026-12-25"), "154.5", "lbs default when no weigh-ins exist");
+    M.state.settings.weightUnit = "kg";
+    assertEqual(M.latestLoggedWeightSeed("2026-12-25"), "70.0", "kg default when no weigh-ins exist");
+    M.state.settings.weightUnit = "lbs";
+
+    M.state.weights = {
+      "2026-12-20": { weight: 165.4, unit: "lbs" },
+      "2026-12-24": { weight: 164.2, unit: "lbs" },
+      "2026-12-28": { weight: 163.0, unit: "lbs" },
+    };
+    assertEqual(M.latestLoggedWeightSeed("2026-12-25"), "164.2", "picks newest weigh-in on or before viewed date");
+    assertEqual(M.latestLoggedWeightSeed("2026-12-24"), "164.2", "exact match on viewed date wins");
+    assertEqual(M.stepWeightValue("164.2", -0.1, "2026-12-25"), "164.1", "−0.1 step without float drift");
+    assertEqual(M.stepWeightValue("164.1", -0.5, "2026-12-25"), "163.6", "−0.5 step");
+    assertEqual(M.stepWeightValue("163.6", 0.5, "2026-12-25"), "164.1", "+0.5 step");
+    assertEqual(M.stepWeightValue("164.1", 0.1, "2026-12-25"), "164.2", "+0.1 step");
+    assertEqual(M.stepWeightValue("0.2", -0.5, "2026-12-25"), "0.1", "clamped above zero");
+    M.state.weights = {};
+  });
+
+  test("Dashboard quick weigh-in & Weight tab 1-tap logging", function () {
+    M.state.weights = { "2026-12-24": { weight: 164.0, unit: "lbs" } };
+    M.state.date = "2026-12-25";
+    M.state.ui = {};
+    M.state.settings.weightUnit = "lbs";
+
+    const closedHtml = M.renderQuickWeighBlock("2026-12-25");
+    assertEqual(closedHtml.indexOf("164.0 lbs") > -1, true, "closed dashboard chip previews seeded weight");
+
+    M.actions.toggleQuickWeigh();
+    assertEqual(M.state.ui.quickWeighOpen, true, "panel opens");
+    assertEqual(M.state.ui.quickWeighVal, "164.0", "pre-seeded to last logged weight");
+    M.actions.stepQuickWeight("-0.5");
+    M.actions.stepQuickWeight("0.1");
+    assertEqual(M.state.ui.quickWeighVal, "163.6", "stepped −0.5 then +0.1");
+    M.actions.saveQuickWeight();
+    assertEqual(M.state.weights["2026-12-25"].weight, 163.6, "logged to viewed date in 1 tap");
+    assertEqual(M.state.ui.quickWeighOpen, false, "panel closes after save");
+
+    // Weight tab: stepping and 1-tap log without typing into the box
+    M.state.date = "2026-12-26";
+    M.state.ui = {};
+    const wtHtml = M.renderWeightTab();
+    assertEqual(wtHtml.indexOf("stepWeightTab") > -1, true, "Weight tab renders stepper buttons");
+    M.actions.stepWeightTab("-0.1");
+    M.actions.logWeight();
+    assertEqual(M.state.weights["2026-12-26"].weight, 163.5, "Weight tab logged stepped weight");
+    M.state.weights = {};
+    M.state.ui = {};
+  });
+
+  // ==== Gemini Live 1 Kitchen Assistant (voice-only + scale video + tool staging) ====
+  test("Live Kitchen Assistant: defaults to Voice-Only, toggles Scale Cam, stages/updates items, and hands off to Review & Add", function () {
+    const prevRec = M.state.recentFoods;
+    const prevRecipes = M.state.recipes;
+    const prevFavs = M.state.favorites;
+    M.state.recipes = [];
+    M.state.favorites = [];
+    M.state.recentFoods = [
+      { id: "f_oikos", name: "Oikos Pro Yogurt", brand: "Danone", source: "History", per100g: true, calories: 72, protein: 11, carbs: 4, fat: 1.5, fiber: 0 },
+      { id: "f_bread", name: "Sourdough Bread", brand: "Bakery", source: "History", per100g: true, calories: 250, protein: 9, carbs: 48, fat: 1.5, fiber: 2.5 },
+    ];
+    M.state.tab = "food";
+    M.state.ui = {};
+
+    M.actions.openLiveKitchen();
+    const fu = M.foodUi();
+    assertEqual(!!fu.liveSession, true, "live session opened");
+    assertEqual(fu.liveSession.useVideo, false, "defaults to Voice-Only mode");
+    assertEqual(M.computeNavDepth(), 2, "treated as a depth-2 Food sub-screen");
+
+    let screen = M.renderFoodTab();
+    assertEqual(screen.indexOf("Voice Only") > -1 && screen.indexOf("Voice + Scale Cam") > -1, true, "renders both mode chips");
+    assertEqual(screen.indexOf("liveScaleVideo") === -1, true, "no video element in Voice-Only mode");
+
+    M.actions.setLiveVideoMode("on");
+    assertEqual(fu.liveSession.useVideo, true, "switched to Voice + Scale Cam");
+    screen = M.renderFoodTab();
+    assertEqual(screen.indexOf("liveScaleVideo") > -1, true, "renders scale camera preview when video mode is on");
+    M.actions.toggleLiveScaleZoom();
+    assertEqual(fu.liveSession.zoomScale, true, "toggles 2x scale zoom");
+
+    // Stage matched item via Gemini Live function_call
+    const res1 = M.handleLiveKitchenToolCall(fu.liveSession, {
+      name: "stage_food_item",
+      arguments: { name: "Oikos yogurt", grams: 250, matches: [1, 999], scale_note: "Scale: 250g" },
+    });
+    assertEqual(res1.status, "staged", "staged item 1");
+    assertEqual(res1.matched_food, "Oikos Pro Yogurt", "matched #1 and dropped out-of-range #999");
+    assertEqual(res1.calories, 180, "72 kcal/100g * 2.5 = 180 kcal computed locally");
+
+    // Stage second item with untared delta note
+    const res2 = M.handleLiveKitchenToolCall(fu.liveSession, {
+      name: "stage_food_item",
+      arguments: { name: "sourdough", grams: 80, matches: [2], scale_note: "Delta: 330g - 250g = 80g" },
+    });
+    assertEqual(res2.status, "staged", "staged item 2");
+    assertEqual(fu.liveSession.stagedRows.length, 2, "two rows staged");
+
+    // Voice correction via update_staged_item
+    const upd = M.handleLiveKitchenToolCall(fu.liveSession, {
+      name: "update_staged_item",
+      arguments: { row_number: 2, new_grams: 100 },
+    });
+    assertEqual(upd.status, "updated", "updated row 2");
+    assertEqual(upd.calories, 250, "rescaled to 100g = 250 kcal");
+
+    // Hand off to Review & Add (batchEntry)
+    M.actions.finishLiveToReview();
+    assertEqual(fu.liveSession, null, "liveSession closed on hand-off");
+    assertEqual(!!fu.batchEntry && fu.batchEntry.items.length === 2, true, "rows transferred to Review & Add");
+    assertEqual(M.computeNavDepth(), 2, "stays cleanly at nav depth 2");
+
+    M.state.recentFoods = prevRec;
+    M.state.recipes = prevRecipes;
+    M.state.favorites = prevFavs;
+    M.state.tab = "dashboard";
+    M.state.ui = {};
+  });
 
   console.log("\n" + pass + " passed, " + fail + " failed");
   process.exit(fail > 0 ? 1 : 0);
