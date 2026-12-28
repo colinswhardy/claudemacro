@@ -192,9 +192,9 @@ const exportLine =
   "renderWeightChart: renderWeightChart, renderManualEntryScreen: renderManualEntryScreen, " +
   "flattenRecipesForSync: flattenRecipesForSync, " +
   "PERSISTED_COLLECTIONS: PERSISTED_COLLECTIONS, NON_BACKED_UP_KEYS: NON_BACKED_UP_KEYS, " +
-  "latestLoggedWeightSeed: latestLoggedWeightSeed, stepWeightValue: stepWeightValue, renderQuickWeighBlock: renderQuickWeighBlock, " +
   "handleLiveKitchenToolCall: handleLiveKitchenToolCall, buildLiveKitchenSystemPrompt: buildLiveKitchenSystemPrompt, " +
   "renderLiveKitchenScreen: renderLiveKitchenScreen, stopLiveKitchenSession: stopLiveKitchenSession, " +
+  "renderApp: renderApp, " +
   "changeActions: changeActions, " +
   "inputActions: inputActions, actions: actions, state: state, DEFAULT_SETTINGS: DEFAULT_SETTINGS };\n";
 
@@ -5357,59 +5357,28 @@ test("the feed is SHADOW MODE: it never moves the day's actual targets", functio
   Object.assign(M.state.settings, coachPrevSettings);
   M.syncTargetBaseline();
 
-  // ==== 1-tap weight entry (Dashboard + Weight tab stepper) ====
-  test("latestLoggedWeightSeed & stepWeightValue: seeds from last weigh-in and steps cleanly by ±0.1 / ±0.5", function () {
-    M.state.weights = {};
-    M.state.date = "2026-12-25";
-    M.state.settings.weightUnit = "lbs";
-    assertEqual(M.latestLoggedWeightSeed("2026-12-25"), "154.5", "lbs default when no weigh-ins exist");
-    M.state.settings.weightUnit = "kg";
-    assertEqual(M.latestLoggedWeightSeed("2026-12-25"), "70.0", "kg default when no weigh-ins exist");
-    M.state.settings.weightUnit = "lbs";
-
-    M.state.weights = {
-      "2026-12-20": { weight: 165.4, unit: "lbs" },
-      "2026-12-24": { weight: 164.2, unit: "lbs" },
-      "2026-12-28": { weight: 163.0, unit: "lbs" },
-    };
-    assertEqual(M.latestLoggedWeightSeed("2026-12-25"), "164.2", "picks newest weigh-in on or before viewed date");
-    assertEqual(M.latestLoggedWeightSeed("2026-12-24"), "164.2", "exact match on viewed date wins");
-    assertEqual(M.stepWeightValue("164.2", -0.1, "2026-12-25"), "164.1", "−0.1 step without float drift");
-    assertEqual(M.stepWeightValue("164.1", -0.5, "2026-12-25"), "163.6", "−0.5 step");
-    assertEqual(M.stepWeightValue("163.6", 0.5, "2026-12-25"), "164.1", "+0.5 step");
-    assertEqual(M.stepWeightValue("164.1", 0.1, "2026-12-25"), "164.2", "+0.1 step");
-    assertEqual(M.stepWeightValue("0.2", -0.5, "2026-12-25"), "0.1", "clamped above zero");
-    M.state.weights = {};
-  });
-
-  test("Dashboard quick weigh-in & Weight tab 1-tap logging", function () {
+  // ==== Reverted Weight tab: empty input ready to type + Voice accessible from Dashboard ====
+  test("Weight tab renders clean empty input without stepper buttons, and Dashboard bottom bar exposes Live Voice", function () {
     M.state.weights = { "2026-12-24": { weight: 164.0, unit: "lbs" } };
     M.state.date = "2026-12-25";
     M.state.ui = {};
-    M.state.settings.weightUnit = "lbs";
-
-    const closedHtml = M.renderQuickWeighBlock("2026-12-25");
-    assertEqual(closedHtml.indexOf("164.0 lbs") > -1, true, "closed dashboard chip previews seeded weight");
-
-    M.actions.toggleQuickWeigh();
-    assertEqual(M.state.ui.quickWeighOpen, true, "panel opens");
-    assertEqual(M.state.ui.quickWeighVal, "164.0", "pre-seeded to last logged weight");
-    M.actions.stepQuickWeight("-0.5");
-    M.actions.stepQuickWeight("0.1");
-    assertEqual(M.state.ui.quickWeighVal, "163.6", "stepped −0.5 then +0.1");
-    M.actions.saveQuickWeight();
-    assertEqual(M.state.weights["2026-12-25"].weight, 163.6, "logged to viewed date in 1 tap");
-    assertEqual(M.state.ui.quickWeighOpen, false, "panel closes after save");
-
-    // Weight tab: stepping and 1-tap log without typing into the box
-    M.state.date = "2026-12-26";
-    M.state.ui = {};
+    M.state.tab = "weight";
     const wtHtml = M.renderWeightTab();
-    assertEqual(wtHtml.indexOf("stepWeightTab") > -1, true, "Weight tab renders stepper buttons");
-    M.actions.stepWeightTab("-0.1");
-    M.actions.logWeight();
-    assertEqual(M.state.weights["2026-12-26"].weight, 163.5, "Weight tab logged stepped weight");
+    assertEqual(wtHtml.indexOf("stepWeightTab") === -1, true, "no stepper buttons on Weight tab");
+    assertEqual(wtHtml.indexOf('value=""') > -1, true, "weight input starts empty so user can type immediately");
+
+    M.state.tab = "dashboard";
+    M.state.session = { userId: "u1" };
+    M.state.settings.aiEnabled = true;
+    const shell = M.renderApp();
+    assertEqual(shell.indexOf('data-action="openLiveKitchen"') > -1, true, "Voice button is accessible from Dashboard");
+
+    // Launching Voice directly from Dashboard switches to food tab with liveSession open
+    M.actions.openLiveKitchen();
+    assertEqual(M.state.tab, "food", "switches to food tab");
+    assertEqual(!!M.foodUi().liveSession, true, "opens liveSession");
     M.state.weights = {};
+    M.state.tab = "dashboard";
     M.state.ui = {};
   });
 
@@ -5474,6 +5443,23 @@ test("the feed is SHADOW MODE: it never moves the day's actual targets", functio
     assertEqual(fu.liveSession, null, "liveSession closed on hand-off");
     assertEqual(!!fu.batchEntry && fu.batchEntry.items.length === 2, true, "rows transferred to Review & Add");
     assertEqual(M.computeNavDepth(), 2, "stays cleanly at nav depth 2");
+
+    // Settings toggles for Live Voice talkback & thinking level + top-of-list prompt hint
+    const aiHtml = M.renderAISection();
+    assertEqual(aiHtml.indexOf("setLiveTalkMode") > -1, true, "Live Voice Talkback toggle renders in AI Settings");
+    assertEqual(aiHtml.indexOf("setLiveThinkingLevel") > -1, true, "Live Thinking Level toggle renders in AI Settings");
+    M.actions.setLiveTalkMode("silent");
+    assertEqual(M.state.settings.liveTalkMode, "silent", "talkback mode saves");
+    M.actions.setLiveThinkingLevel("medium");
+    assertEqual(M.state.settings.liveThinkingLevel, "medium", "thinking level saves");
+
+    const promptSilent = M.buildLiveKitchenSystemPrompt(M.batchFoodIndex(), "silent");
+    assertEqual(promptSilent.indexOf("most frequently/recently used items at the top") > -1, true, "prompt tells model top of list is most frequent");
+    assertEqual(promptSilent.indexOf("Do NOT speak routine confirmations") > -1, true, "silent prompt suppresses routine talkback");
+    const promptBrief = M.buildLiveKitchenSystemPrompt(M.batchFoodIndex(), "brief");
+    assertEqual(promptBrief.indexOf("1 to 3 words maximum") > -1, true, "brief prompt constrains to 1-3 words");
+    M.actions.setLiveTalkMode("brief");
+    M.actions.setLiveThinkingLevel("low");
 
     M.state.recentFoods = prevRec;
     M.state.recipes = prevRecipes;

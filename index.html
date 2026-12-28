@@ -184,7 +184,7 @@ const WIZARD_TRIGGERS = {
 // Bump by 0.01 on every shipped change (see CLAUDE.md Deploy section) -- shown at the bottom of
 // Strategy > Data so Colin can glance at his phone and tell whether the latest push actually
 // landed there yet, rather than guessing from a possibly-stale service-worker cache.
-const APP_VERSION = "1.40";
+const APP_VERSION = "1.41";
 
 const SUPABASE_URL = "https://flwzhavwubgniepiwnqt.supabase.co";
 const SUPABASE_ANON_KEY = "sb_publishable_goCDpfYoolFIqfCVDUkXMw_10c2xGxb";
@@ -195,7 +195,7 @@ const DEFAULT_SETTINGS = {
   goalType: "cut", // "cut" | "bulk" | "maintain"
   goalWeight: 150, goalDate: "2026-09-14", goalRatePerWeek: "",
   startWeight: null, startDate: null,
-  aiProvider: "gemini", aiEnabled: true, geminiApiKey: "",
+  aiProvider: "gemini", aiEnabled: true, geminiApiKey: "", liveTalkMode: "brief", liveThinkingLevel: "low",
   usdaApiKey: "", // personal api.data.gov key; blank = the shared, rate-limited DEMO_KEY
   macroPreset: "Custom",
   macroLocks: { protein: false, carbs: false, fat: false },
@@ -2167,7 +2167,8 @@ function renderApp() {
     '<div class="content">' + renderTabContent() + '</div>' +
     '<div class="bottomBar">' +
       '<div class="quickActions">' +
-        btn({ label: "\u{1F4F7} Scan Barcode", action: "openBarcodeScan", outline: true, full: true, small: true }) +
+        btn({ label: "\u{1F4F7} Scan", action: "openBarcodeScan", outline: true, full: true, small: true }) +
+        (s.settings.aiEnabled ? btn({ label: "\u{1F399}\uFE0F Voice", action: "openLiveKitchen", outline: true, full: true, small: true }) : '') +
         btn({ label: "➕ Add Food", action: "quickAddFood", full: true, small: true }) +
       '</div>' +
       '<div class="bottomNav">' +
@@ -2198,6 +2199,7 @@ actions.setTab = function(tabName) {
   state.tab = tabName;
   state.ui = {}; // reset transient UI state on tab switch
   if (tabName === "food") pendingFocusId = "foodSearchInput";
+  if (tabName === "weight") pendingFocusId = "weightLogInput";
   rerender();
 };
 actions.quickAddFood = function() { actions.setTab("food"); };
@@ -2707,7 +2709,6 @@ function renderDashboard() {
     progressBar(totals.protein, t.proteinTarget, C.protein, "Protein", (set.showPlantProtein && totals.plantProtein > 0) ? "(" + Math.round(totals.plantProtein) + "g plant-based)" : "") +
     progressBar(totals.carbs, t.carbsTarget, C.carbs, "Carbs", totals.fiber > 0 ? "(" + Math.round(totals.fiber) + "g fiber)" : "") +
     progressBar(totals.fat, t.fatTarget, C.fat, "Fat") +
-    renderQuickWeighBlock(state.date) +
     renderDayBoostBlock(t.boost) +
     renderDashboardFeedBlock(state.date, t)
   );
@@ -2801,116 +2802,6 @@ function renderDashboardFeedBlock(dateStr, dayTargets) {
   html += '</div>';
   return html;
 }
-
-// ---- 1-Tap Weight Entry (shared seed & stepper math with the Weight tab) ----
-// Mirrors the Fitness Dashboard's 1-tap weigh-in flow: starts at the viewed day's weight
-// (or most recent logged weight <= viewed day, else latest overall, else unit default) and
-// lets Colin tap -0.5 / -0.1 / +0.1 / +0.5 to dial in today's reading and log in one tap.
-function latestLoggedWeightSeed(forDateStr) {
-  const refDate = forDateStr || state.date;
-  const direct = state.weights && state.weights[refDate];
-  if (direct && isFinite(parseFloat(direct.weight)) && parseFloat(direct.weight) > 0) {
-    return (Math.round(parseFloat(direct.weight) * 10) / 10).toFixed(1);
-  }
-  const dates = Object.keys(state.weights || {}).sort();
-  let pick = null;
-  for (let i = dates.length - 1; i >= 0; i--) {
-    const entry = state.weights[dates[i]];
-    const val = entry && parseFloat(entry.weight);
-    if (isFinite(val) && val > 0) {
-      if (dates[i] <= refDate) { pick = val; break; }
-      if (pick == null) pick = val;
-    }
-  }
-  if (pick != null) return (Math.round(pick * 10) / 10).toFixed(1);
-  return state.settings.weightUnit === "kg" ? "70.0" : "154.5";
-}
-
-function stepWeightValue(currentStr, delta, forDateStr) {
-  const parsed = parseFloat(currentStr);
-  const base = (isFinite(parsed) && parsed > 0) ? parsed : parseFloat(latestLoggedWeightSeed(forDateStr));
-  const next = Math.max(0.1, Math.round((base + delta) * 10) / 10);
-  return next.toFixed(1);
-}
-
-function renderWeightStepperControls(cfg) {
-  return '<div style="display:flex;align-items:center;gap:6px">' +
-    '<button class="chip" data-action="' + cfg.stepAction + '" data-arg="-0.5" style="padding:8px 10px;font-weight:700;font-variant-numeric:tabular-nums">−0.5</button>' +
-    '<button class="chip" data-action="' + cfg.stepAction + '" data-arg="-0.1" style="padding:8px 10px;font-weight:700;font-variant-numeric:tabular-nums">−0.1</button>' +
-    textInput({ id: cfg.inputId, value: cfg.value, type: "number", bind: cfg.bind, enter: cfg.enterAction, style: "flex:1;min-width:0;text-align:center;font-weight:700;font-size:16px;padding:8px 6px" }) +
-    '<button class="chip" data-action="' + cfg.stepAction + '" data-arg="0.1" style="padding:8px 10px;font-weight:700;font-variant-numeric:tabular-nums">+0.1</button>' +
-    '<button class="chip" data-action="' + cfg.stepAction + '" data-arg="0.5" style="padding:8px 10px;font-weight:700;font-variant-numeric:tabular-nums">+0.5</button>' +
-  '</div>';
-}
-
-function renderQuickWeighBlock(dateStr) {
-  const open = !!state.ui.quickWeighOpen;
-  const unit = state.settings.weightUnit || "lbs";
-  const logged = state.weights && state.weights[dateStr];
-  const seed = latestLoggedWeightSeed(dateStr);
-  const currentVal = (state.ui.quickWeighVal != null && state.ui.quickWeighVal !== "") ? state.ui.quickWeighVal : seed;
-  const chipLabel = logged
-    ? "✓ Weight: " + round1(logged.weight).toFixed(1) + " " + (logged.unit || unit)
-    : "⚖️ Weigh in · " + seed + " " + unit;
-
-  let html = '<div style="border-top:1px solid ' + C.border + ';margin-top:14px;padding-top:12px">';
-  html += '<button class="chip' + (logged ? " active" : "") + '" data-action="toggleQuickWeigh" style="width:100%;text-align:center">' +
-    esc(chipLabel) + (open ? " ▴" : " ▾") + '</button>';
-
-  if (open) {
-    const dayWord = dateStr === todayStr() ? "today’s" : dayLabel(dateStr) + "’s";
-    const valid = parseFloat(currentVal) > 0;
-    html += '<div style="margin-top:10px">' +
-      renderWeightStepperControls({
-        stepAction: "stepQuickWeight",
-        inputId: "quickWeighInput",
-        value: currentVal,
-        bind: "quickWeighInput",
-        enterAction: "saveQuickWeight",
-      }) +
-      '<div style="margin-top:8px">' +
-        btn({ id: "saveQuickWeightBtn", label: "Log " + dayWord + " weight (" + unit + ")", action: "saveQuickWeight", full: true, small: true, disabled: !valid }) +
-      '</div>' +
-    '</div>';
-  }
-  html += '</div>';
-  return html;
-}
-
-actions.toggleQuickWeigh = function() {
-  state.ui.quickWeighOpen = !state.ui.quickWeighOpen;
-  if (state.ui.quickWeighOpen) {
-    state.ui.quickWeighVal = latestLoggedWeightSeed(state.date);
-  }
-  rerender();
-};
-inputActions.quickWeighInput = function(val) {
-  state.ui.quickWeighVal = val;
-  const btnEl = document.getElementById("saveQuickWeightBtn");
-  if (btnEl) btnEl.disabled = !(parseFloat(val) > 0);
-};
-actions.stepQuickWeight = function(deltaStr) {
-  const delta = parseFloat(deltaStr) || 0;
-  const cur = (state.ui.quickWeighVal != null && state.ui.quickWeighVal !== "") ? state.ui.quickWeighVal : latestLoggedWeightSeed(state.date);
-  const next = stepWeightValue(cur, delta, state.date);
-  state.ui.quickWeighVal = next;
-  const inputEl = document.getElementById("quickWeighInput");
-  if (inputEl) inputEl.value = next;
-  const btnEl = document.getElementById("saveQuickWeightBtn");
-  if (btnEl) btnEl.disabled = !(parseFloat(next) > 0);
-};
-actions.saveQuickWeight = function() {
-  const raw = (state.ui.quickWeighVal != null && state.ui.quickWeighVal !== "") ? state.ui.quickWeighVal : latestLoggedWeightSeed(state.date);
-  const w = round1(parseFloat(raw));
-  if (!isFinite(w) || !(w > 0)) return;
-  const unit = state.settings.weightUnit || "lbs";
-  const stamp = new Date().toISOString();
-  state.weights[state.date] = { weight: w, unit: unit, timestamp: stamp, updatedAt: stamp };
-  saveWeights();
-  state.ui.quickWeighOpen = false;
-  showToast("✓ " + w.toFixed(1) + " " + unit + " logged");
-  rerender();
-};
 
 // Toggling and stepping are all BUTTONS (no text inputs), so plain rerender() per tap is safe
 // -- the no-rerender-on-keystroke rule only bites on typed fields.
@@ -6215,22 +6106,32 @@ const LIVE_KITCHEN_TOOLS = [
   }
 ];
 
-function buildLiveKitchenSystemPrompt(indexFoods) {
+function buildLiveKitchenSystemPrompt(indexFoods, talkMode) {
+  const mode = talkMode || (state.settings && state.settings.liveTalkMode) || "brief";
   let list = "";
   indexFoods.forEach(function(x, i) {
-    list += (i + 1) + ". " + x.name + (x.brand ? " — " + x.brand : "") + (x.kind === "recipe" ? " (your recipe)" : "") + "\n";
+    const lastG = x.food && x.food.loggedWeight > 0 ? " (last: " + round1(x.food.loggedWeight) + "g)" : "";
+    list += (i + 1) + ". " + x.name + (x.brand ? " — " + x.brand : "") + (x.kind === "recipe" ? " (your recipe)" : "") + lastG + "\n";
   });
+  let talkRule;
+  if (mode === "silent") {
+    talkRule = "5. Do NOT speak routine confirmations — silently call `stage_food_item` or `update_staged_item` and stay quiet. Only respond very briefly if a food or weight is genuinely unclear.\n\n";
+  } else if (mode === "brief") {
+    talkRule = "5. Keep spoken replies ultra-terse: 1 to 3 words maximum (e.g. '248g yogurt' or 'Got it'). No filler or extra sentences. Use `update_staged_item` if he corrects or removes an item.\n\n";
+  } else {
+    talkRule = "5. Keep spoken replies short and friendly (under 10 words, e.g. 'Got it, 248g Oikos yogurt.'). Use `update_staged_item` if he corrects or removes an item.\n\n";
+  }
   return "You are Colin's fast, concise MacroLog kitchen assistant helping him log his meal by voice and (optionally) live video of his digital kitchen scale.\n\n" +
     "RULES:\n" +
     "1. Whenever Colin names a food (either speaking the weight/count OR placing it on the scale in video), immediately call `stage_food_item` so it appears on his screen.\n" +
-    "2. Match foods ONLY using valid 1-based numbers from FOOD LIST below (tolerating singular/plural, brand nicknames, or word order). Use `matches: []` if nothing in FOOD LIST plausibly matches — never invent numbers outside FOOD LIST.\n" +
+    "2. Match foods ONLY using valid 1-based numbers from FOOD LIST below (tolerating singular/plural, brand nicknames, or word order). FOOD LIST is ordered with Colin's recipes and most frequently/recently used items at the top — when a spoken name could match more than one item, prefer the match closer to the top of the list. Use `matches: []` if nothing in FOOD LIST plausibly matches — never invent numbers outside FOOD LIST.\n" +
     "3. READING THE SCALE (when video frames are present):\n" +
     "   - Wait until the digital numbers settle before reading.\n" +
     "   - Track taring vs cumulative pouring: if the scale returned to 0 before the item, use the new reading directly; if Colin added an ingredient on top of the previous item without taring (e.g. scale moved from 250g to 310g), subtract to get the delta (60g) and note it in `scale_note`.\n" +
     "   - Convert oz (* 28.35), lb (* 453.59), or ml (1:1 as grams) to grams.\n" +
     "   - If glare or a bowl blocks the digits, briefly ask Colin to confirm the reading.\n" +
     "4. VOICE-ONLY MODE (when no video frames are sent): rely on the weights or piece counts Colin speaks. If he names a food with no amount, ask 'How many grams?' unless he asks for his usual portion (pass grams: 0).\n" +
-    "5. Keep spoken replies ultra-short (under 10 words, e.g. 'Got it, 248g Oikos yogurt.'). Use `update_staged_item` if he corrects or removes an item.\n\n" +
+    talkRule +
     "FOOD LIST:\n" + (list || "(empty)\n");
 }
 
@@ -6567,6 +6468,10 @@ function renderLiveKitchenScreen(fu) {
 actions.openLiveKitchen = function() {
   stopBarcodeCamera();
   stopLiveKitchenSession();
+  if (state.tab !== "food") {
+    state.tab = "food";
+    state.ui = {};
+  }
   const fu = foodUi();
   fu.liveSession = {
     status: "idle", // "idle" | "connecting" | "live"
@@ -6692,14 +6597,16 @@ actions.startLiveKitchen = async function() {
       throw new Error("Live WebRTC transport unavailable in loaded Gemini SDK.");
     }
 
+    const talkMode = state.settings.liveTalkMode || "brief";
+    const liveThinking = state.settings.liveThinkingLevel === "medium" ? "medium" : "low";
     const serverAi = new GoogleGenAI({ apiKey: key, apiVersion: "v1beta", httpOptions: { apiVersion: "v1beta" } });
     const interaction = await serverAi.interactions.create({
       model: GEMINI_LIVE_MODEL,
       store: false,
-      system_instruction: buildLiveKitchenSystemPrompt(ls.indexFoods),
+      system_instruction: buildLiveKitchenSystemPrompt(ls.indexFoods, talkMode),
       tools: LIVE_KITCHEN_TOOLS,
       generation_config: {
-        thinking_level: "low",
+        thinking_level: liveThinking,
         speech_config: [{ voice: "Fola", language: "en-US" }],
       },
       api_version: "v1beta",
@@ -6717,6 +6624,7 @@ actions.startLiveKitchen = async function() {
     } catch (_) {}
 
     const audioEl = ensureLiveAudioElement();
+    if (audioEl) audioEl.muted = (talkMode === "silent");
     const attachAndConsume = async function() {
       const transport = new InteractionWebRTCTransport({ mediaStream: liveAudioStream, audioElement: audioEl });
       const session = await connectAi.interactions.connect(
@@ -7426,21 +7334,13 @@ function renderWeightTab() {
   const todayWeight = state.weights[state.date];
   const unit = set.weightUnit || "lbs";
 
-  const seedWeight = latestLoggedWeightSeed(state.date);
-  const dispInput = (wu.input != null && wu.input !== "") ? wu.input : seedWeight;
-
   let html = card(
     '<h3 class="cardTitle" style="margin-bottom:4px">Log Weight</h3>' +
-    '<div style="color:' + C.textMut + ';font-size:13px;margin-bottom:12px">' + (todayWeight ? "Logged: " + todayWeight.weight + " " + todayWeight.unit : "Tap −/+ from your last weigh-in (" + seedWeight + " " + unit + ") or type directly") + '</div>' +
-    renderWeightStepperControls({
-      stepAction: "stepWeightTab",
-      inputId: "weightLogInput",
-      value: dispInput,
-      bind: "weightInput",
-      enterAction: "logWeight",
-    }) +
-    '<div style="margin-top:10px">' +
-      btn({ label: "Log Weight (" + unit + ")", action: "logWeight", full: true }) +
+    '<div style="color:' + C.textMut + ';font-size:13px;margin-bottom:16px">' + (todayWeight ? "Logged: " + todayWeight.weight + " " + todayWeight.unit : "No weight logged today") + '</div>' +
+    '<div class="row" style="align-items:center">' +
+      textInput({ id: "weightLogInput", value: wu.input, type: "number", placeholder: todayWeight ? String(todayWeight.weight) : "Enter weight", bind: "weightInput", enter: "logWeight", style: "flex:1" }) +
+      '<span style="color:' + C.textMut + ';font-size:14px;align-self:center;min-width:24px">' + unit + '</span>' +
+      btn({ label: "Log", action: "logWeight" }) +
     '</div>' +
     (todayWeight ? '<div style="margin-top:10px;padding:8px 12px;background:' + C.success + '15;border-radius:8px;display:flex;align-items:center;gap:6px"><span style="color:' + C.success + '">\u2713</span><span style="color:' + C.success + ';font-size:13px">Logged for today: ' + todayWeight.weight + ' ' + todayWeight.unit + '</span></div>' : '')
   );
@@ -8051,26 +7951,14 @@ actions.clearStartPoint = function() {
   rerender();
 };
 
-actions.stepWeightTab = function(deltaStr) {
-  const wu = weightUi();
-  const delta = parseFloat(deltaStr) || 0;
-  const cur = (wu.input != null && wu.input !== "") ? wu.input : latestLoggedWeightSeed(state.date);
-  const next = stepWeightValue(cur, delta, state.date);
-  wu.input = next;
-  const el = document.getElementById("weightLogInput");
-  if (el) el.value = next;
-};
-
 actions.logWeight = function() {
   const wu = weightUi();
-  const raw = (wu.input != null && wu.input !== "") ? wu.input : latestLoggedWeightSeed(state.date);
-  const w = round1(parseFloat(raw));
+  const w = parseFloat(wu.input);
   if (!w || w <= 0) return;
   const stamp = new Date().toISOString();
   state.weights[state.date] = { weight: w, unit: state.settings.weightUnit, timestamp: stamp, updatedAt: stamp };
   saveWeights();
   wu.input = "";
-  showToast("✓ " + w.toFixed(1) + " " + (state.settings.weightUnit || "lbs") + " logged");
   rerender();
 };
 
@@ -9301,6 +9189,24 @@ function renderAISection() {
         '<div style="color:' + C.textMut + ';font-size:12px">Used for food estimation, photo estimates, Describe a Meal, and Insights</div>' +
       '</div></div>';
 
+    const curTalk = set.liveTalkMode || "brief";
+    html += '<div style="margin-bottom:16px"><label class="label" style="margin-bottom:8px">Live Voice Talkback</label>' +
+      '<div class="row">' +
+      [["normal", "Normal"], ["brief", "Brief (1–3 words)"], ["silent", "Silent"]].map(function(o) {
+        return '<button class="chip' + (curTalk === o[0] ? ' active' : '') + '" data-action="setLiveTalkMode" data-arg="' + o[0] + '" style="flex:1;text-align:center">' + o[1] + '</button>';
+      }).join('') +
+      '</div>' +
+      '<div style="color:' + C.textMut + ';font-size:11px;margin-top:4px">Controls how much Gemini talks back while staging items in Live Voice / Scale mode. Silent mutes speaker output and shows items on screen only.</div></div>';
+
+    const curThink = set.liveThinkingLevel === "medium" ? "medium" : "low";
+    html += '<div style="margin-bottom:16px"><label class="label" style="margin-bottom:8px">Live Voice Thinking Level</label>' +
+      '<div class="row">' +
+      [["low", "Low (Fastest)"], ["medium", "Medium (More accurate)"]].map(function(o) {
+        return '<button class="chip' + (curThink === o[0] ? ' active' : '') + '" data-action="setLiveThinkingLevel" data-arg="' + o[0] + '" style="flex:1;text-align:center">' + o[1] + '</button>';
+      }).join('') +
+      '</div>' +
+      '<div style="color:' + C.textMut + ';font-size:11px;margin-top:4px">Low responds fastest (~0.5s); Medium improves untared scale subtraction and fuzzy food matching.</div></div>';
+
     html += '<div><label class="label">Gemini API Key</label>' + textInput({ value: set.geminiApiKey || "", type: "password", bind: "geminiApiKey", placeholder: "Enter your Google AI Studio API key" }) +
       '<div style="color:' + C.textMut + ';font-size:11px;margin-top:4px">Get a free key at ai.google.dev. Stored on this device and synced to your account.</div></div>';
   }
@@ -9313,6 +9219,17 @@ function renderAISection() {
 }
 actions.toggleAiEnabled = function() { state.settings.aiEnabled = !state.settings.aiEnabled; saveSettings(); rerender(); };
 actions.setAiProvider = function() { state.settings.aiProvider = "gemini"; saveSettings(); rerender(); };
+actions.setLiveTalkMode = function(mode) {
+  if (mode !== "normal" && mode !== "brief" && mode !== "silent") return;
+  state.settings.liveTalkMode = mode;
+  saveSettings();
+  rerender();
+};
+actions.setLiveThinkingLevel = function(lvl) {
+  state.settings.liveThinkingLevel = lvl === "medium" ? "medium" : "low";
+  saveSettings();
+  rerender();
+};
 inputActions.geminiApiKey = function(v) { state.settings.geminiApiKey = v; saveSettings(); };
 inputActions.usdaApiKey = function(v) { state.settings.usdaApiKey = v.trim(); saveSettings(); };
 
