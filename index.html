@@ -184,7 +184,7 @@ const WIZARD_TRIGGERS = {
 // Bump by 0.01 on every shipped change (see CLAUDE.md Deploy section) -- shown at the bottom of
 // Strategy > Data so Colin can glance at his phone and tell whether the latest push actually
 // landed there yet, rather than guessing from a possibly-stale service-worker cache.
-const APP_VERSION = "1.42";
+const APP_VERSION = "1.43";
 
 const SUPABASE_URL = "https://flwzhavwubgniepiwnqt.supabase.co";
 const SUPABASE_ANON_KEY = "sb_publishable_goCDpfYoolFIqfCVDUkXMw_10c2xGxb";
@@ -195,7 +195,7 @@ const DEFAULT_SETTINGS = {
   goalType: "cut", // "cut" | "bulk" | "maintain"
   goalWeight: 150, goalDate: "2026-09-14", goalRatePerWeek: "",
   startWeight: null, startDate: null,
-  aiProvider: "gemini", aiEnabled: true, geminiApiKey: "", liveTalkMode: "brief", liveThinkingLevel: "low",
+  aiProvider: "gemini", aiEnabled: true, geminiApiKey: "", liveTalkMode: "brief", liveThinkingLevel: "low", barcodeAutoLog: false,
   usdaApiKey: "", // personal api.data.gov key; blank = the shared, rate-limited DEMO_KEY
   macroPreset: "Custom",
   macroLocks: { protein: false, carbs: false, fat: false },
@@ -4370,7 +4370,13 @@ function renderBarcodeScanScreen(fu) {
   inner += '<div id="barcodeScanHint" style="height:18px;text-align:center;color:' + C.primary + ';font-size:12px;margin-bottom:6px"></div>';
   if (fu.scanLoading) inner += '<div style="text-align:center;color:' + C.textMut + ';font-size:13px;margin-bottom:12px">Looking up product…</div>';
   if (fu.scanError) inner += '<div style="padding:10px 12px;background:' + C.warning + '15;border-radius:8px;color:' + C.warning + ';font-size:13px;margin-bottom:12px">' + esc(fu.scanError) + '</div>';
-  inner += '<div style="color:' + C.textMut + ';font-size:12px;margin-bottom:16px">Point your camera at a barcode — it scans automatically. Or type the number in below.</div>';
+  inner += '<div style="color:' + C.textMut + ';font-size:12px;margin-bottom:12px">Point your camera at a barcode — it scans automatically. Or type the number in below.</div>';
+  if (fu.scanTarget !== "ingredient") {
+    inner += '<div style="display:flex;justify-content:space-between;align-items:center;padding:8px 12px;background:' + C.inputBg + ';border-radius:10px;border:1px solid ' + C.border + ';margin-bottom:12px">' +
+      '<div><div style="font-size:13px;font-weight:600">⚡ Auto-Log Single Serving</div><div style="color:' + C.textMut + ';font-size:11px">Skip confirmation when a known serving size is found</div></div>' +
+      toggleSwitch(!!state.settings.barcodeAutoLog, "toggleBarcodeAutoLog") +
+    '</div>';
+  }
   inner += '<div class="row" style="align-items:center">' +
     textInput({ value: fu.scanManualCode, type: "text", placeholder: "Enter barcode number", bind: "scanManualCode", enter: "lookupManualBarcode", style: "flex:1" }) +
     btn({ label: "Look Up", action: "lookupManualBarcode", disabled: fu.scanLoading }) +
@@ -4627,6 +4633,23 @@ function deliverScannedFood(food, weightStr) {
     pk.servingBasis = null; pk.qty = "1";
     pendingFocusId = "ingredientWeightInput";
   } else {
+    // Optional Auto-Log Barcode Mode: if enabled and the product has a known single-serving
+    // weight (remembered custom barcode weight or Open Food Facts servingSizes[0]), log 1
+    // serving immediately via confirmAddFood instead of stopping on the weight confirmation screen.
+    if (state.settings.barcodeAutoLog) {
+      const parsedW = parseFloat(weightStr);
+      const servingW = (food.servingSizes && food.servingSizes[0] && parseFloat(food.servingSizes[0].grams)) || 0;
+      const autoW = (isFinite(parsedW) && parsedW > 0) ? parsedW : (isFinite(servingW) && servingW > 0 ? servingW : 0);
+      if (autoW > 0) {
+        fu.addingFood = food;
+        fu.addWeight = String(round1(autoW));
+        fu.addServingBasis = null; fu.addQty = "1";
+        fu._confirmLock = 0;
+        actions.confirmAddFood();
+        showToast("✓ Auto-logged: " + food.name + " (" + round1(autoW) + "g)");
+        return;
+      }
+    }
     fu.addingFood = food;
     fu.addWeight = weightStr;
     fu.addServingBasis = null; fu.addQty = "1";
@@ -6103,6 +6126,28 @@ const LIVE_KITCHEN_TOOLS = [
       },
       required: ["row_number"]
     }
+  },
+  {
+    type: "function",
+    name: "log_staged_items",
+    description: "Immediately logs all currently staged items that matched a saved food in FOOD LIST. ONLY call this when Colin explicitly says to log them (e.g. 'log it', 'log all of that', 'add them', 'looks good, log those'). Unmatched items stay staged for manual review.",
+    parameters: {
+      type: "object",
+      properties: {}
+    }
+  },
+  {
+    type: "function",
+    name: "log_body_weight",
+    description: "Logs Colin's body weight / morning weigh-in for the currently viewed date (e.g. when he says 'I weighed 163.8 this morning' or 'log my weight at 164.2').",
+    parameters: {
+      type: "object",
+      properties: {
+        weight: { type: "number", description: "Body weight number spoken by Colin." },
+        unit: { type: "string", description: "Optional unit spoken ('lbs' or 'kg'). Defaults to Colin's app weight unit." }
+      },
+      required: ["weight"]
+    }
   }
 ];
 
@@ -6131,9 +6176,46 @@ function buildLiveKitchenSystemPrompt(indexFoods, talkMode) {
     "   - Convert oz (* 28.35), lb (* 453.59), or ml (1:1 as grams) to grams.\n" +
     "   - If glare or a bowl blocks the digits, briefly ask Colin to confirm the reading.\n" +
     "4. VOICE-ONLY MODE (when no video frames are sent): rely on the weights or piece counts Colin speaks. If he names a food with no amount, ask 'How many grams?' unless he asks for his usual portion (pass grams: 0).\n" +
+    "5. EXTRA VOICE COMMANDS:\n" +
+    "   - If Colin says 'log it', 'log all of that', 'add those', or confirms he's ready to save the staged meal, call `log_staged_items` right away.\n" +
+    "   - If Colin mentions his morning weigh-in / body weight (e.g. 'weighed 163.8 today'), call `log_body_weight` immediately.\n" +
     talkRule +
     "FOOD LIST:\n" + (list || "(empty)\n");
 }
+
+actions.liveCommitMatched = function(ls) {
+  if (!ls || !Array.isArray(ls.stagedRows)) {
+    return { loggedCount: 0, totalCalories: 0, remainingUnmatched: 0, loggedNames: [] };
+  }
+  const keep = [];
+  let loggedCount = 0;
+  let totalCalories = 0;
+  const loggedNames = [];
+  ls.stagedRows.forEach(function(row) {
+    const food = row && row.candidates && row.candidates[row.selectedIdx];
+    const g = parseFloat(row && row.grams);
+    if (food && isFinite(g) && g > 0) {
+      const m = calcMacrosForWeight(food, g);
+      addFoodToLog(Object.assign({}, anchorFoodBase(food), {
+        loggedWeight: g,
+        loggedMacros: m,
+        timestamp: new Date().toISOString(),
+      }));
+      loggedCount++;
+      totalCalories += m.calories;
+      loggedNames.push(food.name);
+    } else {
+      keep.push(row);
+    }
+  });
+  ls.stagedRows = keep;
+  return {
+    loggedCount: loggedCount,
+    totalCalories: Math.round(totalCalories),
+    remainingUnmatched: keep.length,
+    loggedNames: loggedNames,
+  };
+};
 
 function handleLiveKitchenToolCall(ls, call) {
   if (!ls || !call) return { error: "No active live session" };
@@ -6201,6 +6283,44 @@ function handleLiveKitchenToolCall(ls, call) {
       grams: parseFloat(row.grams) || 0,
       calories: kcal
     };
+  }
+
+  if (call.name === "log_staged_items") {
+    const res = actions.liveCommitMatched(ls);
+    if (res.loggedCount === 0) {
+      return { status: "nothing_to_log", message: "No matched items with valid weights are staged yet.", remaining_unmatched: res.remainingUnmatched };
+    }
+    ls.lastLoggedSummary = "Logged " + res.loggedCount + " item" + (res.loggedCount === 1 ? "" : "s") + " (" + res.totalCalories + " kcal)";
+    showToast("✓ " + ls.lastLoggedSummary);
+    return {
+      status: "logged",
+      logged_count: res.loggedCount,
+      total_calories: res.totalCalories,
+      remaining_unmatched: res.remainingUnmatched,
+      logged_names: res.loggedNames,
+    };
+  }
+
+  if (call.name === "log_body_weight") {
+    const rawW = parseFloat(args.weight);
+    if (!isFinite(rawW) || rawW < 20 || rawW > 500) {
+      return { error: "Invalid body weight value" };
+    }
+    const targetUnit = state.settings.weightUnit || "lbs";
+    const spokenUnit = String(args.unit || "").trim().toLowerCase();
+    let finalW = rawW;
+    if ((spokenUnit === "kg" || spokenUnit === "kgs" || spokenUnit === "kilograms") && targetUnit === "lbs") {
+      finalW = rawW * 2.20462;
+    } else if ((spokenUnit === "lb" || spokenUnit === "lbs" || spokenUnit === "pounds") && targetUnit === "kg") {
+      finalW = rawW / 2.20462;
+    }
+    finalW = round1(finalW);
+    const stamp = new Date().toISOString();
+    state.weights[state.date] = { weight: finalW, unit: targetUnit, timestamp: stamp, updatedAt: stamp };
+    saveWeights();
+    ls.loggedWeightNote = finalW.toFixed(1) + " " + targetUnit;
+    showToast("⚖️ Weight logged: " + ls.loggedWeightNote);
+    return { status: "logged", date: state.date, weight: finalW, unit: targetUnit };
   }
 
   return { error: "Unknown tool: " + call.name };
@@ -6329,9 +6449,16 @@ function renderLiveTranscriptHtml(ls) {
 }
 
 function renderLiveStagedHtml(ls) {
+  let bannerHtml = "";
+  if (ls.loggedWeightNote) {
+    bannerHtml += '<div style="margin-bottom:8px;padding:7px 10px;background:' + C.success + '18;border:1px solid ' + C.success + '44;border-radius:8px;color:' + C.success + ';font-size:12px;font-weight:600">⚖️ Body weight logged: ' + esc(ls.loggedWeightNote) + '</div>';
+  }
+  if (ls.lastLoggedSummary) {
+    bannerHtml += '<div style="margin-bottom:8px;padding:7px 10px;background:' + C.primary + '18;border:1px solid ' + C.primary + '44;border-radius:8px;color:' + C.primary + ';font-size:12px;font-weight:600">✓ ' + esc(ls.lastLoggedSummary) + '</div>';
+  }
   const rows = ls.stagedRows || [];
   if (!rows.length) {
-    return '<div style="color:' + C.textMut + ';font-size:13px;text-align:center;padding:12px 0">No items staged yet — items appear here automatically as you speak.</div>';
+    return bannerHtml + '<div style="color:' + C.textMut + ';font-size:13px;text-align:center;padding:12px 0">No items staged yet — speak foods or your morning weight, and items appear here automatically.</div>';
   }
   let totalKcal = 0;
   let listHtml = "";
@@ -6355,10 +6482,16 @@ function renderLiveStagedHtml(ls) {
       '</div>' +
     '</div>';
   });
-  return '<div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:8px">' +
+  return bannerHtml + '<div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:8px">' +
       '<span style="font-size:12px;font-weight:600;color:' + C.textSec + '">' + rows.length + ' item' + (rows.length === 1 ? "" : "s") + ' staged</span>' +
       '<span style="font-size:13px;font-weight:700;color:' + C.calories + '">' + Math.round(totalKcal).toLocaleString() + ' kcal</span>' +
     '</div>' + listHtml;
+}
+
+function countLiveMatchedRows(ls) {
+  return ((ls && ls.stagedRows) || []).filter(function(r) {
+    return !!(r && r.candidates && r.candidates[r.selectedIdx] && parseFloat(r.grams) > 0);
+  }).length;
 }
 
 function patchLiveDom() {
@@ -6369,11 +6502,17 @@ function patchLiveDom() {
   if (tb) tb.innerHTML = renderLiveTranscriptHtml(ls);
   const sb = document.getElementById("liveStagedBlock");
   if (sb) sb.innerHTML = renderLiveStagedHtml(ls);
+  const n = (ls.stagedRows || []).length;
+  const m = countLiveMatchedRows(ls);
+  const logAllBtn = document.getElementById("liveLogAllBtn");
+  if (logAllBtn) {
+    logAllBtn.disabled = m === 0;
+    logAllBtn.textContent = m > 0 ? "⚡ Log All (" + m + ")" : "⚡ Log All";
+  }
   const revBtn = document.getElementById("liveReviewBtn");
   if (revBtn) {
-    const n = (ls.stagedRows || []).length;
     revBtn.disabled = n === 0;
-    revBtn.textContent = n > 0 ? "Review & Add (" + n + ") →" : "Review & Add →";
+    revBtn.textContent = n > 0 ? "Review (" + n + ") →" : "Review →";
   }
 }
 
@@ -6455,11 +6594,13 @@ function renderLiveKitchenScreen(fu) {
   html += card(top);
 
   const count = (ls.stagedRows || []).length;
+  const matchedCount = countLiveMatchedRows(ls);
   html += card(
     '<h3 class="cardTitle" style="margin-bottom:10px">Staged Meal Items</h3>' +
     '<div id="liveStagedBlock">' + renderLiveStagedHtml(ls) + '</div>' +
     '<div class="row" style="margin-top:12px">' +
-      btn({ id: "liveReviewBtn", label: count > 0 ? "Review & Add (" + count + ") →" : "Review & Add →", action: "finishLiveToReview", full: true, disabled: count === 0 }) +
+      btn({ id: "liveLogAllBtn", label: matchedCount > 0 ? "⚡ Log All (" + matchedCount + ")" : "⚡ Log All", action: "liveLogAllMatched", extraStyle: "flex:1", disabled: matchedCount === 0 }) +
+      btn({ id: "liveReviewBtn", label: count > 0 ? "Review (" + count + ") →" : "Review →", action: "finishLiveToReview", outline: true, extraStyle: "flex:1", disabled: count === 0 }) +
     '</div>'
   );
   return html;
@@ -6554,6 +6695,31 @@ actions.finishLiveToReview = function() {
   // Lateral swap at nav depth 2 (liveSession -> batchEntry), keeping Back button depth clean.
   fu.liveSession = null;
   fu.batchEntry = { text: summary, loading: false, error: null, items: rows, search: null };
+  rerender();
+};
+
+actions.liveLogAllMatched = function() {
+  const fu = foodUi();
+  const ls = fu.liveSession;
+  if (!ls) return;
+  const now = Date.now();
+  if (ls._logAllLock && now - ls._logAllLock < 600) return;
+  ls._logAllLock = now;
+  const res = actions.liveCommitMatched(ls);
+  if (res.loggedCount === 0) {
+    showToast("No matched items ready to log");
+    return;
+  }
+  if (res.remainingUnmatched > 0) {
+    showToast("✓ Logged " + res.loggedCount + " matched · " + res.remainingUnmatched + " left to review");
+    actions.finishLiveToReview();
+    return;
+  }
+  stopLiveKitchenSession();
+  fu.liveSession = null;
+  state.tab = "dashboard";
+  state.ui = {};
+  showToast("✓ Logged " + res.loggedCount + " item" + (res.loggedCount === 1 ? "" : "s") + " (" + res.totalCalories + " kcal)");
   rerender();
 };
 
@@ -9167,15 +9333,20 @@ function renderDisplaySection() {
     html += '<button class="chip' + (set.carbsDisplay === o[0] ? ' active' : '') + '" data-action="setCarbsDisplay" data-arg="' + o[0] + '" style="flex:1;text-align:center;padding:10px">' + o[1] + '</button>';
   });
   html += '</div></div>';
-  html += '<div style="display:flex;justify-content:space-between;align-items:center;padding:12px 14px;background:' + C.inputBg + ';border-radius:10px;border:1px solid ' + C.border + '">' +
+  html += '<div style="display:flex;justify-content:space-between;align-items:center;padding:12px 14px;background:' + C.inputBg + ';border-radius:10px;border:1px solid ' + C.border + ';margin-bottom:10px">' +
     '<div><div style="font-size:14px">Show Plant Protein</div><div style="color:' + C.textMut + ';font-size:12px;margin-top:2px">Show the "(Xg plant-based)" estimate under Protein on the dashboard</div></div>' +
     toggleSwitch(set.showPlantProtein, "toggleShowPlantProtein") +
+  '</div>';
+  html += '<div style="display:flex;justify-content:space-between;align-items:center;padding:12px 14px;background:' + C.inputBg + ';border-radius:10px;border:1px solid ' + C.border + '">' +
+    '<div><div style="font-size:14px">⚡ Auto-Log Single-Serve Barcodes</div><div style="color:' + C.textMut + ';font-size:12px;margin-top:2px">Automatically log 1 serving on scan when a product has a known serving size</div></div>' +
+    toggleSwitch(!!set.barcodeAutoLog, "toggleBarcodeAutoLog") +
   '</div>';
   return card(html);
 }
 actions.setWeightUnit = function(u) { state.settings.weightUnit = u; saveSettings(); rerender(); };
 actions.setCarbsDisplay = function(v) { state.settings.carbsDisplay = v; saveSettings(); rerender(); };
 actions.toggleShowPlantProtein = function() { state.settings.showPlantProtein = !state.settings.showPlantProtein; saveSettings(); rerender(); };
+actions.toggleBarcodeAutoLog = function() { state.settings.barcodeAutoLog = !state.settings.barcodeAutoLog; saveSettings(); rerender(); };
 
 function renderAISection() {
   const set = state.settings;

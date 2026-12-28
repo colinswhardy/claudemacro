@@ -2282,6 +2282,22 @@ const FOOD_CREATION_PATHS = [
       M.actions.batchAddItem("0");
     },
   },
+  {
+    name: "Live Kitchen Assistant log-all / voice log-it (liveCommitMatched)",
+    covers: ["liveCommitMatched"],
+    run: function (fu) {
+      const ls = {
+        stagedRows: [{
+          phrase: "leftover chili (250g)", name: "leftover chili", count: null,
+          grams: "250", gramsSource: "stated",
+          candidates: [{ id: "ai_live_fix", name: "Leftover Chili", source: "AI Estimate", per100g: false,
+            calories: 500, protein: 30, carbs: 40, fat: 22, fiber: 5, loggedWeight: 400 }],
+          selectedIdx: 0, status: "pending",
+        }],
+      };
+      M.actions.liveCommitMatched(ls);
+    },
+  },
 ];
 
 FOOD_CREATION_PATHS.forEach(function (path) {
@@ -5464,6 +5480,74 @@ test("the feed is SHADOW MODE: it never moves the day's actual targets", functio
     M.actions.setLiveTalkMode("brief");
     M.actions.setLiveThinkingLevel("low");
 
+    // Item #1 (Voice log_staged_items + Log All button) & Item #5 (Voice log_body_weight)
+    M.state.foodLogs = {};
+    M.state.weights = {};
+    M.state.date = "2026-12-28";
+    M.state.settings.weightUnit = "lbs";
+    M.actions.openLiveKitchen();
+    const ls2 = M.foodUi().liveSession;
+    // Stage 1 matched item + 1 unmatched item
+    M.handleLiveKitchenToolCall(ls2, { name: "stage_food_item", arguments: { name: "Oikos yogurt", grams: 250, matches: [1] } });
+    M.handleLiveKitchenToolCall(ls2, { name: "stage_food_item", arguments: { name: "Mystery Dragonfruit", grams: 120, matches: [] } });
+    const logRes = M.handleLiveKitchenToolCall(ls2, { name: "log_staged_items", arguments: {} });
+    assertEqual(logRes.status, "logged", "voice log_staged_items logged matched item");
+    assertEqual(logRes.logged_count, 1, "logged 1 matched item");
+    assertEqual(logRes.remaining_unmatched, 1, "kept 1 unmatched item staged for review");
+    assertEqual((M.state.foodLogs["2026-12-28"] || []).length, 1, "1 food entry added to today's log");
+    assertEqual(M.state.foodLogs["2026-12-28"][0].macros.calories, 180, "exact local macro math preserved");
+
+    // Voice body weight logging (direct + kg->lbs conversion)
+    const wtRes = M.handleLiveKitchenToolCall(ls2, { name: "log_body_weight", arguments: { weight: 163.8 } });
+    assertEqual(wtRes.status, "logged", "voice log_body_weight succeeded");
+    assertEqual(M.state.weights["2026-12-28"].weight, 163.8, "saved body weight for viewed date");
+    const wtKgRes = M.handleLiveKitchenToolCall(ls2, { name: "log_body_weight", arguments: { weight: 75, unit: "kg" } });
+    assertEqual(wtKgRes.weight, 165.3, "converted 75 kg to 165.3 lbs");
+    const wtBad = M.handleLiveKitchenToolCall(ls2, { name: "log_body_weight", arguments: { weight: 5 } });
+    assertEqual(!!wtBad.error, true, "rejects implausible body weight");
+
+    // One-tap ⚡ Log All button when all staged rows match
+    M.actions.openLiveKitchen();
+    const ls3 = M.foodUi().liveSession;
+    M.handleLiveKitchenToolCall(ls3, { name: "stage_food_item", arguments: { name: "sourdough", grams: 100, matches: [2] } });
+    M.actions.liveLogAllMatched();
+    assertEqual(M.state.tab, "dashboard", "liveLogAllMatched returns to dashboard when all items matched");
+    assertEqual((M.state.foodLogs["2026-12-28"] || []).length, 2, "second entry added to today's log");
+
+    // Item #4: Auto-Log Single-Serve Barcodes
+    M.state.foodLogs = {};
+    M.state.settings.barcodeAutoLog = true;
+    const prefHtml = M.renderDisplaySection();
+    assertEqual(prefHtml.indexOf("toggleBarcodeAutoLog") > -1, true, "Auto-Log toggle renders in Preferences");
+    M.state.tab = "food";
+    M.state.ui = {};
+    const fuB = M.foodUi();
+    fuB.scanningBarcode = true;
+    const scanHtml = M.renderFoodTab();
+    assertEqual(scanHtml.indexOf("toggleBarcodeAutoLog") > -1, true, "Auto-Log toggle renders on Barcode Scan screen");
+
+    // Product with known serving size auto-logs immediately
+    M.deliverScannedFood({
+      id: "off_bar1", name: "Quest Bar", brand: "Quest", source: "Open Food Facts (Barcode)",
+      per100g: true, calories: 333, protein: 33.3, carbs: 35, fat: 13.3, fiber: 20,
+      servingSizes: [{ label: "1 bar (60g)", grams: 60 }],
+    }, "");
+    assertEqual((M.state.foodLogs["2026-12-28"] || []).length, 1, "barcodeAutoLog logged known single serving immediately");
+    assertEqual(M.state.foodLogs["2026-12-28"][0].weight, 60, "logged exact 60g serving weight");
+
+    // Product WITHOUT serving size safely opens Adding Food instead of guessing 100g
+    fuB.scanningBarcode = true;
+    fuB.addingFood = null;
+    M.deliverScannedFood({
+      id: "off_bulk1", name: "Oats Bulk", brand: "", source: "Open Food Facts (Barcode)",
+      per100g: true, calories: 380, protein: 13, carbs: 67, fat: 7, fiber: 10, servingSizes: [],
+    }, "");
+    assertEqual((M.state.foodLogs["2026-12-28"] || []).length, 1, "did NOT auto-log product with no serving size");
+    assertEqual(fuB.addingFood && fuB.addingFood.id, "off_bulk1", "opened Adding Food screen instead");
+
+    M.state.settings.barcodeAutoLog = false;
+    M.state.foodLogs = {};
+    M.state.weights = {};
     M.state.recentFoods = prevRec;
     M.state.recipes = prevRecipes;
     M.state.favorites = prevFavs;
