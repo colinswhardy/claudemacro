@@ -184,7 +184,7 @@ const WIZARD_TRIGGERS = {
 // Bump by 0.01 on every shipped change (see CLAUDE.md Deploy section) -- shown at the bottom of
 // Strategy > Data so Colin can glance at his phone and tell whether the latest push actually
 // landed there yet, rather than guessing from a possibly-stale service-worker cache.
-const APP_VERSION = "1.41";
+const APP_VERSION = "1.42";
 
 const SUPABASE_URL = "https://flwzhavwubgniepiwnqt.supabase.co";
 const SUPABASE_ANON_KEY = "sb_publishable_goCDpfYoolFIqfCVDUkXMw_10c2xGxb";
@@ -2168,7 +2168,7 @@ function renderApp() {
     '<div class="bottomBar">' +
       '<div class="quickActions">' +
         btn({ label: "\u{1F4F7} Scan", action: "openBarcodeScan", outline: true, full: true, small: true }) +
-        (s.settings.aiEnabled ? btn({ label: "\u{1F399}\uFE0F Voice", action: "openLiveKitchen", outline: true, full: true, small: true }) : '') +
+        (s.settings.aiEnabled ? btn({ label: "\u{1F399}\uFE0F Voice", action: "openLiveKitchen", arg: "autostart", outline: true, full: true, small: true }) : '') +
         btn({ label: "➕ Add Food", action: "quickAddFood", full: true, small: true }) +
       '</div>' +
       '<div class="bottomNav">' +
@@ -6465,7 +6465,7 @@ function renderLiveKitchenScreen(fu) {
   return html;
 }
 
-actions.openLiveKitchen = function() {
+actions.openLiveKitchen = function(modeArg) {
   stopBarcodeCamera();
   stopLiveKitchenSession();
   if (state.tab !== "food") {
@@ -6485,6 +6485,9 @@ actions.openLiveKitchen = function() {
     indexFoods: batchFoodIndex(),
   };
   rerender();
+  if (modeArg === "autostart") {
+    actions.startLiveKitchen();
+  }
 };
 
 actions.closeLiveKitchen = function() {

@@ -5371,12 +5371,15 @@ test("the feed is SHADOW MODE: it never moves the day's actual targets", functio
     M.state.session = { userId: "u1" };
     M.state.settings.aiEnabled = true;
     const shell = M.renderApp();
-    assertEqual(shell.indexOf('data-action="openLiveKitchen"') > -1, true, "Voice button is accessible from Dashboard");
+    assertEqual(shell.indexOf('data-action="openLiveKitchen" data-arg="autostart"') > -1, true, "Dashboard Voice button auto-starts immediately");
 
-    // Launching Voice directly from Dashboard switches to food tab with liveSession open
-    M.actions.openLiveKitchen();
+    // Launching Voice directly from Dashboard with autostart switches to food tab in Voice-Only mode and starts immediately
+    M.state.settings.geminiApiKey = "";
+    M.actions.openLiveKitchen("autostart");
     assertEqual(M.state.tab, "food", "switches to food tab");
     assertEqual(!!M.foodUi().liveSession, true, "opens liveSession");
+    assertEqual(M.foodUi().liveSession.useVideo, false, "stays voice-only without video");
+    assertEqual(typeof M.foodUi().liveSession.error, "string", "startLiveKitchen ran immediately (flagged missing key)");
     M.state.weights = {};
     M.state.tab = "dashboard";
     M.state.ui = {};
