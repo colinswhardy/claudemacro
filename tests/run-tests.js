@@ -194,6 +194,7 @@ const exportLine =
   "PERSISTED_COLLECTIONS: PERSISTED_COLLECTIONS, NON_BACKED_UP_KEYS: NON_BACKED_UP_KEYS, " +
   "handleLiveKitchenToolCall: handleLiveKitchenToolCall, buildLiveKitchenSystemPrompt: buildLiveKitchenSystemPrompt, " +
   "renderLiveKitchenScreen: renderLiveKitchenScreen, stopLiveKitchenSession: stopLiveKitchenSession, " +
+  "normalizeNutritionLabelResult: normalizeNutritionLabelResult, applyNutritionLabelToCustomBarcode: applyNutritionLabelToCustomBarcode, " +
   "renderApp: renderApp, " +
   "changeActions: changeActions, " +
   "inputActions: inputActions, actions: actions, state: state, DEFAULT_SETTINGS: DEFAULT_SETTINGS };\n";
@@ -5551,6 +5552,71 @@ test("the feed is SHADOW MODE: it never moves the day's actual targets", functio
     M.state.recentFoods = prevRec;
     M.state.recipes = prevRecipes;
     M.state.favorites = prevFavs;
+    M.state.tab = "dashboard";
+    M.state.ui = {};
+  });
+
+  // ==== Product Not Found: Nutrition Label Photo Reader + Voice-Note Name ====
+  test("Product Not Found: renders label photo & voice-note controls, normalizes label extraction, and populates form", function () {
+    M.state.tab = "food";
+    M.state.ui = {};
+    M.state.settings.aiEnabled = true;
+    const fu = M.foodUi();
+    fu.scanningBarcode = true;
+    fu.scanNotFoundCode = "064100884129";
+    fu.customBarcodeManual = { name: "", weight: "100", calories: "", protein: "", carbs: "", fat: "", fiber: "" };
+
+    const notFoundHtml = M.renderFoodTab();
+    assertEqual(notFoundHtml.indexOf("clickBarcodeLabelPhoto") > -1, true, "renders Take Photo of Nutrition Label button");
+    assertEqual(notFoundHtml.indexOf("toggleBarcodeNameVoiceNote") > -1, true, "renders voice-note button beside Food Name");
+
+    // Case 1: Label photo has visible product name + printed serving grams
+    const parsed1 = M.normalizeNutritionLabelResult({
+      name: "Kirkland Chocolate Brownie Bar",
+      serving_label: "1 bar (60g)",
+      serving_grams: 60,
+      estimated_grams: null,
+      calories: 190,
+      protein: 21,
+      carbs: 22,
+      fat: 7,
+      fiber: 10,
+    });
+    assertEqual(parsed1.name, "Kirkland Chocolate Brownie Bar", "preserves visible product name");
+    assertEqual(parsed1.weight, 60, "extracts printed serving grams");
+    assertEqual(parsed1.warn, false, "no warning when serving grams printed");
+    M.applyNutritionLabelToCustomBarcode(fu, parsed1);
+    assertEqual(fu.customBarcodeManual.name, "Kirkland Chocolate Brownie Bar", "auto-populates name when blank");
+    assertEqual(fu.customBarcodeManual.calories, "190", "auto-populates calories");
+    assertEqual(fu.customBarcodeManual.protein, "21", "auto-populates protein");
+    assertEqual(fu.customBarcodeManual.carbs, "22", "auto-populates carbs");
+    assertEqual(fu.customBarcodeManual.fat, "7", "auto-populates fat");
+    assertEqual(fu.customBarcodeManual.fiber, "10", "auto-populates fiber");
+
+    // Case 2: Generic placeholder name on back-of-box label + no printed grams (estimated grams)
+    fu.customBarcodeManual = { name: "", weight: "100", calories: "", protein: "", carbs: "", fat: "", fiber: "" };
+    const parsed2 = M.normalizeNutritionLabelResult({
+      name: "Nutrition Facts",
+      serving_label: "2 tbsp",
+      serving_grams: null,
+      estimated_grams: 30,
+      calories: 35,
+      protein: 0,
+      carbs: 6,
+      fat: 1,
+      fiber: 0,
+    });
+    assertEqual(parsed2.name, "", "strips generic 'Nutrition Facts' placeholder so user can type or voice-note");
+    assertEqual(parsed2.weight, 30, "uses estimated grams when label omits gram weight");
+    assertEqual(parsed2.warn, true, "flags warning to verify estimated gram weight");
+    M.applyNutritionLabelToCustomBarcode(fu, parsed2);
+    assertEqual(fu.customBarcodeManual.name, "", "leaves name empty for typing or voice note");
+
+    // Case 3: User already dictated/typed name before snapping label -> name is preserved
+    fu.customBarcodeManual.name = "Spicy Garlic Sauce";
+    M.applyNutritionLabelToCustomBarcode(fu, parsed1);
+    assertEqual(fu.customBarcodeManual.name, "Spicy Garlic Sauce", "does not overwrite user-provided name");
+
     M.state.tab = "dashboard";
     M.state.ui = {};
   });

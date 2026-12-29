@@ -184,7 +184,7 @@ const WIZARD_TRIGGERS = {
 // Bump by 0.01 on every shipped change (see CLAUDE.md Deploy section) -- shown at the bottom of
 // Strategy > Data so Colin can glance at his phone and tell whether the latest push actually
 // landed there yet, rather than guessing from a possibly-stale service-worker cache.
-const APP_VERSION = "1.43";
+const APP_VERSION = "1.44";
 
 const SUPABASE_URL = "https://flwzhavwubgniepiwnqt.supabase.co";
 const SUPABASE_ANON_KEY = "sb_publishable_goCDpfYoolFIqfCVDUkXMw_10c2xGxb";
@@ -4335,11 +4335,43 @@ function renderBarcodeScanScreen(fu) {
 
   if (fu.scanNotFoundCode) {
     const m = fu.customBarcodeManual;
+    const labelBusy = !!fu.scanLabelLoading;
+    const voiceRec = !!fu.barcodeVoiceRecording;
+    const voiceBusy = !!fu.barcodeVoiceLoading;
     let inner = '<h3 class="cardTitle" style="margin-bottom:4px">Product Not Found</h3>' +
-      '<div style="color:' + C.textMut + ';font-size:13px;margin-bottom:16px">No match for barcode ' + esc(fu.scanNotFoundCode) + '. Enter it once and MacroLog will remember it next time you scan this barcode.</div>' +
-      '<div style="display:flex;flex-direction:column;gap:10px">' +
-        '<div><label class="label">Food Name</label>' + textInput({ value: m.name, placeholder: "e.g. Trail Mix", bind: "customBarcodeName", enter: "saveCustomBarcode" }) + '</div>' +
-        '<div><label class="label">Weight (g)</label>' + textInput({ value: m.weight, type: "number", bind: "customBarcodeWeight", enter: "saveCustomBarcode" }) + '</div>' +
+      '<div style="color:' + C.textMut + ';font-size:13px;margin-bottom:12px">No match for barcode <span style="font-family:monospace">' + esc(fu.scanNotFoundCode) + '</span>. Snap the nutrition label or enter it once to remember forever.</div>';
+
+    if (state.settings.aiEnabled) {
+      inner += '<input type="file" accept="image/*" id="barcodeLabelPhotoInput" data-change="barcodeLabelPhoto" style="display:none">' +
+        '<div style="margin-bottom:10px">' +
+          btn({
+            label: labelBusy ? "Reading nutrition facts…" : "\u{1F4F8} Take Photo of Nutrition Label",
+            action: "clickBarcodeLabelPhoto",
+            full: true,
+            disabled: labelBusy || voiceBusy,
+          }) +
+        '</div>';
+    }
+    if (fu.scanLabelMsg) {
+      const msgColor = fu.scanLabelWarn ? C.warning : C.success;
+      inner += '<div style="margin-bottom:10px;padding:8px 10px;background:' + msgColor + '15;border:1px solid ' + msgColor + '44;border-radius:8px;color:' + msgColor + ';font-size:12px;display:flex;justify-content:space-between;align-items:center;gap:8px">' +
+        '<span>' + esc(fu.scanLabelMsg) + '</span>' +
+        (state.settings.aiEnabled ? '<button class="chip" data-action="clickBarcodeLabelPhoto" style="padding:3px 8px;font-size:11px;flex-shrink:0">Retake</button>' : '') +
+      '</div>';
+    }
+    if (fu.scanLabelError) {
+      inner += '<div style="margin-bottom:10px;padding:8px 10px;background:' + C.danger + '15;border-radius:8px;color:' + C.danger + ';font-size:12px">' + esc(fu.scanLabelError) + '</div>';
+    }
+
+    const voiceBtnLabel = voiceBusy ? "…" : (voiceRec ? "\u23F9 Done" : "\u{1F399}\uFE0F");
+    inner += '<div style="display:flex;flex-direction:column;gap:10px">' +
+        '<div><label class="label">Food Name' + (voiceRec ? ' <span style="color:' + C.danger + ';font-weight:600">· Listening… say the name &amp; tap Done</span>' : '') + '</label>' +
+          '<div class="row" style="align-items:center">' +
+            textInput({ id: "customBarcodeNameInput", value: m.name, placeholder: "Type or tap \u{1F399}\uFE0F to say name", bind: "customBarcodeName", enter: "saveCustomBarcode", style: "flex:1" }) +
+            (state.settings.aiEnabled ? btn({ label: voiceBtnLabel, action: "toggleBarcodeNameVoiceNote", outline: !voiceRec, color: voiceRec ? "danger" : undefined, small: true, disabled: voiceBusy || labelBusy }) : '') +
+          '</div>' +
+        '</div>' +
+        '<div><label class="label">Serving Weight (g)</label>' + textInput({ value: m.weight, type: "number", bind: "customBarcodeWeight", enter: "saveCustomBarcode" }) + '</div>' +
         '<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">' +
           '<div><label class="label" style="color:' + C.calories + '">Calories (kcal)</label>' + textInput({ id: "customBarcodeCaloriesInput", value: m.calories, type: "number", bind: "customBarcodeCalories", enter: "saveCustomBarcode" }) + '</div>' +
           '<div><label class="label" style="color:' + C.protein + '">Protein (g)</label>' + textInput({ value: m.protein, type: "number", bind: "customBarcodeProtein", enter: "saveCustomBarcode" }) + '</div>' +
@@ -4347,11 +4379,11 @@ function renderBarcodeScanScreen(fu) {
           '<div><label class="label" style="color:' + C.fat + '">Fat (g)</label>' + textInput({ value: m.fat, type: "number", bind: "customBarcodeFat", enter: "saveCustomBarcode" }) + '</div>' +
           '<div><label class="label" style="color:' + C.textMut + '">Fiber (g)</label>' + textInput({ value: m.fiber, type: "number", bind: "customBarcodeFiber", enter: "saveCustomBarcode" }) + '</div>' +
         '</div>' +
-        '<div style="color:' + C.textMut + ';font-size:11px">Calories auto-calculate from protein/carbs/fat — edit it directly to override.</div>' +
+        '<div style="color:' + C.textMut + ';font-size:11px">Calories auto-calculate if you edit protein/carbs/fat — edit calories directly to override.</div>' +
       '</div>';
     inner += '<div class="row" style="margin-top:16px">' +
       btn({ label: "Cancel", action: "cancelCustomBarcode", outline: true, full: true }) +
-      btn({ label: "Save & Add", action: "saveCustomBarcode", full: true }) +
+      btn({ label: "Save & Add", action: "saveCustomBarcode", full: true, disabled: labelBusy }) +
     '</div>';
     html += card(inner);
     return html;
@@ -4426,10 +4458,36 @@ function formatScanDiag(d) {
   return parts.join(" · ");
 }
 
+let barcodeLabelSeq = 0;
+let barcodeVoiceSeq = 0;
+let barcodeVoiceRecorder = null;
+let barcodeVoiceStream = null;
+let barcodeVoiceTimer = null;
+let barcodeSpeechRec = null;
+
+function stopBarcodeVoiceNote(abortCurrent) {
+  if (abortCurrent) barcodeVoiceSeq++;
+  if (barcodeVoiceTimer) { clearTimeout(barcodeVoiceTimer); barcodeVoiceTimer = null; }
+  if (barcodeSpeechRec) {
+    try { barcodeSpeechRec.abort(); } catch (_) {}
+    barcodeSpeechRec = null;
+  }
+  if (barcodeVoiceRecorder) {
+    const rec = barcodeVoiceRecorder;
+    barcodeVoiceRecorder = null;
+    try { if (rec.state !== "inactive") rec.stop(); } catch (_) {}
+  }
+  if (barcodeVoiceStream) {
+    try { barcodeVoiceStream.getTracks().forEach(function(t){ t.stop(); }); } catch (_) {}
+    barcodeVoiceStream = null;
+  }
+}
+
 function stopBarcodeCamera() {
   barcodeSessionSeq++; // a tick still in flight for the old session drops out at its next check
   if (barcodeDetectionRAF) { cancelAnimationFrame(barcodeDetectionRAF); barcodeDetectionRAF = null; }
   if (barcodeStream) { barcodeStream.getTracks().forEach(function(t){ t.stop(); }); barcodeStream = null; }
+  stopBarcodeVoiceNote(true);
   scanDiagEnd("closed");
 }
 
@@ -4679,6 +4737,7 @@ async function handleBarcodeDetected(code) {
   if (result.notFound) {
     fu.scanNotFoundCode = code;
     fu.customBarcodeManual = { name: "", weight: "100", calories: "", protein: "", carbs: "", fat: "", fiber: "" };
+    resetBarcodeLabelUi(fu);
     rerender();
     return;
   }
@@ -4747,8 +4806,299 @@ actions.lookupManualBarcode = async function() {
     if (el) el.value = m.calories;
   };
 });
+// ---- Nutrition Label Photo Reader + Voice-Note Name (Product Not Found screen) ----
+function resetBarcodeLabelUi(fu) {
+  if (!fu) return;
+  barcodeLabelSeq++;
+  stopBarcodeVoiceNote(true);
+  fu.scanLabelLoading = false;
+  fu.scanLabelMsg = null;
+  fu.scanLabelWarn = false;
+  fu.scanLabelError = null;
+  fu.barcodeVoiceRecording = false;
+  fu.barcodeVoiceLoading = false;
+}
+
+const GENERIC_LABEL_NAMES = new Set([
+  "nutrition facts", "nutrition label", "nutrition information", "valeur nutritive",
+  "supplement facts", "unknown", "food", "food item", "product", "custom food", "n/a", "none", "null"
+]);
+
+function normalizeNutritionLabelResult(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  let cleanName = String(raw.name || "").trim();
+  if (GENERIC_LABEL_NAMES.has(cleanName.toLowerCase())) cleanName = "";
+
+  const servingLabel = String(raw.serving_label || "").trim();
+  const printedG = parseFloat(raw.serving_grams);
+  const estG = parseFloat(raw.estimated_grams);
+  let weight = 100;
+  let warn = false;
+  let badge = "";
+
+  if (isFinite(printedG) && printedG > 0) {
+    weight = round1(printedG);
+    badge = "✓ Read from label" + (servingLabel ? " · Serving: " + servingLabel : " (" + weight + "g)");
+  } else if (isFinite(estG) && estG > 0) {
+    weight = round1(estG);
+    warn = true;
+    badge = "⚠ Label says “" + (servingLabel || "1 serving") + "” (no grams) — estimated " + weight + "g, verify weight";
+  } else {
+    weight = 100;
+    warn = true;
+    badge = "⚠ Serving weight wasn’t clear on label — defaulted to 100g, verify weight";
+  }
+
+  const numOr0 = function(v, roundInt) {
+    const n = Math.max(0, parseFloat(v) || 0);
+    return roundInt ? Math.round(n) : round1(n);
+  };
+  const protein = numOr0(raw.protein, false);
+  const carbs = numOr0(raw.carbs, false);
+  const fat = numOr0(raw.fat, false);
+  const fiber = numOr0(raw.fiber, false);
+  const rawCal = parseFloat(raw.calories);
+  const calories = (isFinite(rawCal) && rawCal >= 0) ? Math.round(rawCal) : calcCaloriesFromMacros(protein, carbs, fat);
+
+  return {
+    name: cleanName,
+    servingLabel: servingLabel,
+    weight: weight,
+    calories: calories,
+    protein: protein,
+    carbs: carbs,
+    fat: fat,
+    fiber: fiber,
+    warn: warn,
+    badge: badge,
+  };
+}
+
+function applyNutritionLabelToCustomBarcode(fu, parsed) {
+  if (!fu || !parsed) return;
+  const m = fu.customBarcodeManual;
+  if (parsed.name && !(m.name || "").trim()) {
+    m.name = parsed.name;
+  }
+  m.weight = String(parsed.weight);
+  m.calories = String(parsed.calories);
+  m.protein = String(parsed.protein);
+  m.carbs = String(parsed.carbs);
+  m.fat = String(parsed.fat);
+  m.fiber = String(parsed.fiber);
+  fu.scanLabelMsg = parsed.badge;
+  fu.scanLabelWarn = !!parsed.warn;
+  fu.scanLabelError = null;
+  if (!(m.name || "").trim()) {
+    pendingFocusId = "customBarcodeNameInput";
+  }
+}
+
+async function parseNutritionLabelWithGemini(photoBase64, apiKey) {
+  const prompt = 'Read this packaged food Nutrition Facts label (and any product/brand name clearly visible on the package). Return ONLY valid JSON (no markdown fences): {"name":"product name ONLY if clearly visible in the photo, otherwise empty string \\"\\" (never output generic labels like \'Nutrition Facts\' or \'Food\')","serving_label":"serving size text printed on label, e.g. \'1 bar (60g)\' or \'2 tbsp\'","serving_grams":number or null,"estimated_grams":number or null,"calories":number,"protein":number,"carbs":number,"fat":number,"fiber":number}. Rules: serving_grams is the exact gram (or ml treated 1:1 as grams) weight printed for 1 serving, or null if no gram/ml weight is printed. estimated_grams is only set when serving_grams is null (estimate a realistic gram weight for serving_label). Extract calories, total fat, total carbohydrate, dietary fiber, and protein for ONE serving as printed.';
+  try {
+    const res = await geminiGenerateContent([
+      { inline_data: { mime_type: "image/jpeg", data: photoBase64 } },
+      { text: prompt }
+    ], apiKey);
+    if (res.error) return { error: res.error };
+    const raw = JSON.parse((res.text || "").replace(/```json|```/g, "").trim());
+    const parsed = normalizeNutritionLabelResult(raw);
+    if (!parsed) return { error: "Couldn’t parse nutrition numbers from that photo." };
+    return { data: parsed };
+  } catch (e) {
+    return { error: (e && e.message) || "Couldn’t read nutrition label." };
+  }
+}
+
+actions.clickBarcodeLabelPhoto = function() {
+  const el = document.getElementById("barcodeLabelPhotoInput");
+  if (el) { el.value = ""; el.click(); }
+};
+
+changeActions.barcodeLabelPhoto = function(el) {
+  const file = el && el.files && el.files[0];
+  if (!file) return;
+  const fu = foodUi();
+  if (!fu.scanNotFoundCode) return;
+  const key = (state.settings.geminiApiKey || "").trim();
+  if (!key) {
+    fu.scanLabelError = "Add your Gemini API key under Strategy → AI Settings first.";
+    rerender();
+    return;
+  }
+  const mySeq = ++barcodeLabelSeq;
+  const targetCode = fu.scanNotFoundCode;
+  fu.scanLabelLoading = true;
+  fu.scanLabelError = null;
+  rerender();
+
+  // Compressed on-device (~200-400KB) and never stored on state or localStorage.
+  compressPhotoFile(file, async function(dataUrl) {
+    if (mySeq !== barcodeLabelSeq || foodUi().scanNotFoundCode !== targetCode) return;
+    if (!dataUrl || dataUrl.indexOf(",") < 0) {
+      fu.scanLabelLoading = false;
+      fu.scanLabelError = "Couldn’t read that photo — please try again.";
+      rerender();
+      return;
+    }
+    const b64 = dataUrl.split(",")[1];
+    const res = await parseNutritionLabelWithGemini(b64, key);
+    if (mySeq !== barcodeLabelSeq || foodUi().scanNotFoundCode !== targetCode) return;
+    fu.scanLabelLoading = false;
+    if (res.error) {
+      fu.scanLabelError = res.error;
+      rerender();
+      return;
+    }
+    applyNutritionLabelToCustomBarcode(fu, res.data);
+    rerender();
+  });
+};
+
+async function transcribeFoodNameWithGemini(audioBase64, mimeType, apiKey) {
+  const prompt = 'Transcribe ONLY the food or product name spoken in this voice note. Remove filler words like "call this", "name is", or "it is". Return ONLY the clean food name in Title Case as plain text (no quotes, no markdown, no extra commentary).';
+  try {
+    const res = await geminiGenerateContent([
+      { inline_data: { mime_type: mimeType || "audio/webm", data: audioBase64 } },
+      { text: prompt }
+    ], apiKey);
+    if (res.error) return { error: res.error };
+    const clean = (res.text || "").replace(/^["'“”]+|["'“”.]+$/g, "").trim();
+    if (!clean) return { error: "Didn’t catch a name — try speaking again." };
+    return { name: clean };
+  } catch (e) {
+    return { error: (e && e.message) || "Voice transcription failed." };
+  }
+}
+
+actions.toggleBarcodeNameVoiceNote = async function() {
+  const fu = foodUi();
+  if (!fu.scanNotFoundCode || fu.barcodeVoiceLoading) return;
+
+  // Second tap stops active recording and triggers transcription.
+  if (fu.barcodeVoiceRecording) {
+    if (barcodeVoiceTimer) { clearTimeout(barcodeVoiceTimer); barcodeVoiceTimer = null; }
+    if (barcodeVoiceRecorder && barcodeVoiceRecorder.state !== "inactive") {
+      try { barcodeVoiceRecorder.stop(); } catch (_) {}
+    } else if (barcodeSpeechRec) {
+      try { barcodeSpeechRec.stop(); } catch (_) {}
+    }
+    return;
+  }
+
+  const key = (state.settings.geminiApiKey || "").trim();
+  const targetCode = fu.scanNotFoundCode;
+  const mySeq = ++barcodeVoiceSeq;
+  fu.scanLabelError = null;
+
+  // Primary path: MediaRecorder + Gemini audio transcription (works in Android Capacitor WebView + browsers).
+  if (key && typeof navigator !== "undefined" && navigator.mediaDevices && navigator.mediaDevices.getUserMedia && typeof MediaRecorder !== "undefined") {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      if (mySeq !== barcodeVoiceSeq || foodUi().scanNotFoundCode !== targetCode) {
+        stream.getTracks().forEach(function(t){ t.stop(); });
+        return;
+      }
+      barcodeVoiceStream = stream;
+      const mime = (typeof MediaRecorder.isTypeSupported === "function" && MediaRecorder.isTypeSupported("audio/webm;codecs=opus"))
+        ? "audio/webm;codecs=opus"
+        : ((typeof MediaRecorder.isTypeSupported === "function" && MediaRecorder.isTypeSupported("audio/mp4")) ? "audio/mp4" : "");
+      const rec = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+      const chunks = [];
+      barcodeVoiceRecorder = rec;
+      fu.barcodeVoiceRecording = true;
+      rerender();
+
+      rec.ondataavailable = function(ev) { if (ev.data && ev.data.size > 0) chunks.push(ev.data); };
+      rec.onstop = function() {
+        if (barcodeVoiceStream) {
+          try { barcodeVoiceStream.getTracks().forEach(function(t){ t.stop(); }); } catch (_) {}
+          barcodeVoiceStream = null;
+        }
+        barcodeVoiceRecorder = null;
+        if (mySeq !== barcodeVoiceSeq || foodUi().scanNotFoundCode !== targetCode) return;
+        fu.barcodeVoiceRecording = false;
+        if (!chunks.length) { rerender(); return; }
+        const blobType = (rec.mimeType || "audio/webm").split(";")[0];
+        const blob = new Blob(chunks, { type: blobType });
+        fu.barcodeVoiceLoading = true;
+        rerender();
+        const reader = new FileReader();
+        reader.onload = async function(ev) {
+          if (mySeq !== barcodeVoiceSeq || foodUi().scanNotFoundCode !== targetCode) return;
+          const dataUrl = String((ev && ev.target && ev.target.result) || "");
+          const comma = dataUrl.indexOf(",");
+          if (comma < 0) {
+            fu.barcodeVoiceLoading = false;
+            fu.scanLabelError = "Couldn’t read voice note.";
+            rerender();
+            return;
+          }
+          const out = await transcribeFoodNameWithGemini(dataUrl.slice(comma + 1), blobType, key);
+          if (mySeq !== barcodeVoiceSeq || foodUi().scanNotFoundCode !== targetCode) return;
+          fu.barcodeVoiceLoading = false;
+          if (out.error) { fu.scanLabelError = out.error; }
+          else if (out.name) { fu.customBarcodeManual.name = out.name; }
+          rerender();
+        };
+        reader.readAsDataURL(blob);
+      };
+
+      rec.start();
+      barcodeVoiceTimer = setTimeout(function() {
+        if (barcodeVoiceRecorder === rec && rec.state !== "inactive") {
+          try { rec.stop(); } catch (_) {}
+        }
+      }, 7000);
+      return;
+    } catch (e) {
+      stopBarcodeVoiceNote(false);
+      fu.barcodeVoiceRecording = false;
+      fu.scanLabelError = "Couldn’t access microphone (" + ((e && e.message) || "permission denied") + ").";
+      rerender();
+      return;
+    }
+  }
+
+  // Fallback path: browser SpeechRecognition when no Gemini key or MediaRecorder is available.
+  const SR = typeof window !== "undefined" && (window.SpeechRecognition || window.webkitSpeechRecognition);
+  if (SR) {
+    try {
+      const sr = new SR();
+      sr.lang = "en-US";
+      sr.interimResults = false;
+      sr.maxAlternatives = 1;
+      barcodeSpeechRec = sr;
+      fu.barcodeVoiceRecording = true;
+      rerender();
+      sr.onresult = function(ev) {
+        if (mySeq !== barcodeVoiceSeq || foodUi().scanNotFoundCode !== targetCode) return;
+        const transcript = ev.results && ev.results[0] && ev.results[0][0] && ev.results[0][0].transcript;
+        if (transcript && transcript.trim()) fu.customBarcodeManual.name = transcript.trim();
+      };
+      sr.onerror = function(ev) {
+        if (mySeq !== barcodeVoiceSeq || foodUi().scanNotFoundCode !== targetCode) return;
+        fu.scanLabelError = "Voice input error (" + ((ev && ev.error) || "failed") + ").";
+      };
+      sr.onend = function() {
+        barcodeSpeechRec = null;
+        if (mySeq !== barcodeVoiceSeq || foodUi().scanNotFoundCode !== targetCode) return;
+        fu.barcodeVoiceRecording = false;
+        rerender();
+      };
+      sr.start();
+      return;
+    } catch (_) {}
+  }
+
+  fu.scanLabelError = key ? "Voice input isn’t supported on this browser." : "Add your Gemini API key under Strategy → AI Settings to use voice notes.";
+  rerender();
+};
+
 actions.cancelCustomBarcode = function() {
   const fu = foodUi();
+  resetBarcodeLabelUi(fu);
   fu.scanNotFoundCode = null;
   fu.scanManualCode = "";
   rerender();
@@ -4757,7 +5107,15 @@ actions.saveCustomBarcode = function() {
   const fu = foodUi();
   const code = fu.scanNotFoundCode;
   const m = fu.customBarcodeManual;
-  if (!code || !m.name.trim()) return;
+  if (!code || !m.name.trim()) {
+    if (code && !m.name.trim()) {
+      showToast("Add a food name (type or tap 🎙️)");
+      pendingFocusId = "customBarcodeNameInput";
+      rerender();
+    }
+    return;
+  }
+  resetBarcodeLabelUi(fu);
   const weight = positiveGramsOr(m.weight, 100);
   const food = {
     id: "barcode_" + code, name: m.name.trim(), brand: "", source: "Custom Barcode Entry",
