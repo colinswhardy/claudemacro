@@ -184,7 +184,7 @@ const WIZARD_TRIGGERS = {
 // Bump by 0.01 on every shipped change (see CLAUDE.md Deploy section) -- shown at the bottom of
 // Strategy > Data so Colin can glance at his phone and tell whether the latest push actually
 // landed there yet, rather than guessing from a possibly-stale service-worker cache.
-const APP_VERSION = "1.44";
+const APP_VERSION = "1.45";
 
 const SUPABASE_URL = "https://flwzhavwubgniepiwnqt.supabase.co";
 const SUPABASE_ANON_KEY = "sb_publishable_goCDpfYoolFIqfCVDUkXMw_10c2xGxb";
@@ -6520,9 +6520,9 @@ function buildLiveKitchenSystemPrompt(indexFoods, talkMode) {
   if (mode === "silent") {
     talkRule = "5. Do NOT speak routine confirmations — silently call `stage_food_item` or `update_staged_item` and stay quiet. Only respond very briefly if a food or weight is genuinely unclear.\n\n";
   } else if (mode === "brief") {
-    talkRule = "5. Keep spoken replies ultra-terse: 1 to 3 words maximum (e.g. '248g yogurt' or 'Got it'). No filler or extra sentences. Use `update_staged_item` if he corrects or removes an item.\n\n";
+    talkRule = "6. Keep spoken replies ultra-terse: 1 to 3 words maximum AFTER the tool call completes (do not speak before calling a tool; e.g. '79g sour cream' or 'Got it'). No filler or extra sentences. Use `update_staged_item` if he corrects or removes an item.\n\n";
   } else {
-    talkRule = "5. Keep spoken replies short and friendly (under 10 words, e.g. 'Got it, 248g Oikos yogurt.'). Use `update_staged_item` if he corrects or removes an item.\n\n";
+    talkRule = "6. Speak ONLY after the tool call completes (not before), keeping replies short and friendly (under 10 words, e.g. 'Got it, 248g Oikos yogurt.'). Use `update_staged_item` if he corrects or removes an item.\n\n";
   }
   return "You are Colin's fast, concise MacroLog kitchen assistant helping him log his meal by voice and (optionally) live video of his digital kitchen scale.\n\n" +
     "RULES:\n" +
@@ -6789,7 +6789,7 @@ async function startLiveVideoCapture(mySeq) {
 }
 
 function renderLiveTranscriptHtml(ls) {
-  const lines = ls.captions || [];
+  const lines = (ls.captions || []).filter(function(c) { return c && c.text && c.text.trim(); });
   if (!lines.length) {
     return '<div style="color:' + C.textMut + ';font-size:12px">' +
       (ls.status === "live"
@@ -6874,27 +6874,67 @@ function patchLiveDom() {
   }
 }
 
+// Live Interactions transcript events arrive as:
+//   output.transcript.start -> { transcript_id, source: "user" | "model" } (no text yet)
+//   output.transcript.delta -> { transcript_id, text, transcription_type: "interim" | "final" } (often omits `source`!)
+//   output.transcript.stop  -> { transcript_id }
+// Two critical rules (fixed 2026-12-30 after screenshot showed blank "You:" + user speech labeled
+// "Gemini:" + Gemini replies chopped down to their last 2-3 words):
+//  1. Match existing captions by `transcript_id` FIRST (only falling back to `source` when no
+//     `transcript_id` is present), and inherit `entry.source` from `start` instead of defaulting
+//     a source-less `.delta` to `"model"`.
+//  2. Keep separate `finalText` + `interimText` buffers per `transcript_id`: `"interim"` deltas
+//     replace `interimText` (live ASR hypothesis), while `"final"` deltas APPEND to `finalText`
+//     (incremental spoken chunks) and clear `interimText` -- never overwrite the whole sentence
+//     with just the last delta chunk.
 function updateLiveCaption(ls, ev) {
   if (!ls || !ev) return;
-  const id = ev.transcript_id || (ev.source + "_cur");
-  const src = ev.source === "user" ? "user" : "model";
+  const hasExplicitId = !!ev.transcript_id;
+  const explicitSrc = ev.source === "user" ? "user" : (ev.source === "model" ? "model" : null);
+  const id = hasExplicitId ? String(ev.transcript_id) : ((explicitSrc || "model") + "_cur");
+
   let entry = null;
   for (let i = ls.captions.length - 1; i >= 0; i--) {
-    if (ls.captions[i].id === id && ls.captions[i].source === src) { entry = ls.captions[i]; break; }
-  }
-  if (!entry) {
-    entry = { id: id, source: src, text: "", final: false };
-    ls.captions.push(entry);
-    if (ls.captions.length > 12) ls.captions.shift();
-  }
-  if (typeof ev.text === "string" && ev.text) {
-    if (ev.event_type === "output.transcript.delta" && ev.transcription_type !== "final") {
-      entry.text += ev.text;
-    } else {
-      entry.text = ev.text;
+    if (hasExplicitId) {
+      if (ls.captions[i].id === id) { entry = ls.captions[i]; break; }
+    } else if (ls.captions[i].id === id && (!explicitSrc || ls.captions[i].source === explicitSrc) && !ls.captions[i].final) {
+      entry = ls.captions[i];
+      break;
     }
   }
-  if (ev.transcription_type === "final" || ev.event_type === "output.transcript.stop") {
+  if (!entry) {
+    entry = { id: id, source: explicitSrc || "model", finalText: "", interimText: "", text: "", final: false };
+    ls.captions.push(entry);
+    if (ls.captions.length > 16) ls.captions.shift();
+  } else if (explicitSrc) {
+    entry.source = explicitSrc;
+  }
+
+  const chunk = typeof ev.text === "string" ? ev.text : (typeof ev.delta === "string" ? ev.delta : "");
+  if (chunk) {
+    if (ev.transcription_type === "interim") {
+      entry.interimText = chunk;
+    } else if (ev.event_type === "output.transcript.stop") {
+      if (!entry.finalText) entry.finalText = chunk;
+      entry.interimText = "";
+    } else {
+      // "final" delta (or unspecified delta): append incremental chunk unless server sent cumulative prefix
+      if (entry.finalText && chunk.indexOf(entry.finalText) === 0) {
+        entry.finalText = chunk;
+      } else {
+        const joiner = (entry.finalText && !/\s$/.test(entry.finalText) && !/^[\s.,!?;:%)]/.test(chunk)) ? " " : "";
+        entry.finalText += joiner + chunk;
+      }
+      entry.interimText = "";
+    }
+    entry.text = (entry.finalText + (entry.interimText ? (entry.finalText && !/\s$/.test(entry.finalText) && !/^\s/.test(entry.interimText) ? " " : "") + entry.interimText : "")).trim();
+  }
+  if (ev.event_type === "output.transcript.stop") {
+    if (!entry.finalText && entry.interimText) {
+      entry.finalText = entry.interimText;
+      entry.interimText = "";
+      entry.text = entry.finalText.trim();
+    }
     entry.final = true;
   }
 }

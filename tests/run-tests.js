@@ -194,6 +194,7 @@ const exportLine =
   "PERSISTED_COLLECTIONS: PERSISTED_COLLECTIONS, NON_BACKED_UP_KEYS: NON_BACKED_UP_KEYS, " +
   "handleLiveKitchenToolCall: handleLiveKitchenToolCall, buildLiveKitchenSystemPrompt: buildLiveKitchenSystemPrompt, " +
   "renderLiveKitchenScreen: renderLiveKitchenScreen, stopLiveKitchenSession: stopLiveKitchenSession, " +
+  "updateLiveCaption: updateLiveCaption, renderLiveTranscriptHtml: renderLiveTranscriptHtml, " +
   "normalizeNutritionLabelResult: normalizeNutritionLabelResult, applyNutritionLabelToCustomBarcode: applyNutritionLabelToCustomBarcode, " +
   "renderApp: renderApp, " +
   "changeActions: changeActions, " +
@@ -5619,6 +5620,35 @@ test("the feed is SHADOW MODE: it never moves the day's actual targets", functio
 
     M.state.tab = "dashboard";
     M.state.ui = {};
+  });
+
+  // ==== Live transcript caption assembly (the 2026-12-30 "sour cream" screenshot bug) ====
+  test("updateLiveCaption: preserves 'user' source across source-less deltas, appends final model chunks instead of clobbering, and hides empty start rows", function () {
+    const ls = { status: "live", useVideo: false, captions: [] };
+
+    // 1. output.transcript.start has source="user" and no text -> must NOT render a blank "You:" row
+    M.updateLiveCaption(ls, { event_type: "output.transcript.start", transcript_id: "tr_u1", source: "user" });
+    assertEqual(M.renderLiveTranscriptHtml(ls).indexOf("You:"), -1, "empty start event does not render a blank You: line");
+
+    // 2. output.transcript.delta omits `source` -> must inherit "user" via transcript_id, NOT spawn a fake "Gemini:" row
+    M.updateLiveCaption(ls, { event_type: "output.transcript.delta", transcript_id: "tr_u1", transcription_type: "interim", text: "14 grams" });
+    M.updateLiveCaption(ls, { event_type: "output.transcript.delta", transcript_id: "tr_u1", transcription_type: "final", text: "14 grams no 79 grams of 14% sour cream" });
+    M.updateLiveCaption(ls, { event_type: "output.transcript.stop", transcript_id: "tr_u1" });
+    assertEqual(ls.captions.length, 1, "stayed one single user caption entry");
+    assertEqual(ls.captions[0].source, "user", "kept source='user' even when delta omitted source");
+    assertEqual(ls.captions[0].text, "14 grams no 79 grams of 14% sour cream", "full user utterance preserved");
+
+    // 3. Model streams multiple "final" delta word chunks -> must APPEND into full sentence, not clobber to last chunk
+    M.updateLiveCaption(ls, { event_type: "output.transcript.start", transcript_id: "tr_m1", source: "model" });
+    M.updateLiveCaption(ls, { event_type: "output.transcript.delta", transcript_id: "tr_m1", transcription_type: "final", text: "79g 14" });
+    M.updateLiveCaption(ls, { event_type: "output.transcript.delta", transcript_id: "tr_m1", transcription_type: "final", text: "percent sour cream." });
+    M.updateLiveCaption(ls, { event_type: "output.transcript.stop", transcript_id: "tr_m1" });
+    assertEqual(ls.captions.length, 2, "one user line + one model line");
+    assertEqual(ls.captions[1].source, "model", "model source");
+    assertEqual(ls.captions[1].text, "79g 14 percent sour cream.", "appended model final delta chunks instead of truncating to 'percent sour cream.'");
+
+    const html = M.renderLiveTranscriptHtml(ls);
+    assertEqual(html.indexOf("You: ") > -1 && html.indexOf("Gemini: ") > -1, true, "renders both You: and Gemini: cleanly");
   });
 
   console.log("\n" + pass + " passed, " + fail + " failed");
