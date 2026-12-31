@@ -195,6 +195,8 @@ const exportLine =
   "handleLiveKitchenToolCall: handleLiveKitchenToolCall, buildLiveKitchenSystemPrompt: buildLiveKitchenSystemPrompt, " +
   "renderLiveKitchenScreen: renderLiveKitchenScreen, stopLiveKitchenSession: stopLiveKitchenSession, " +
   "updateLiveCaption: updateLiveCaption, renderLiveTranscriptHtml: renderLiveTranscriptHtml, " +
+  "renderDashboardWeightRow: renderDashboardWeightRow, " +
+  "mergeHealthConnectWeightSamples: mergeHealthConnectWeightSamples, syncHealthConnectWeights: syncHealthConnectWeights, " +
   "normalizeNutritionLabelResult: normalizeNutritionLabelResult, applyNutritionLabelToCustomBarcode: applyNutritionLabelToCustomBarcode, " +
   "renderApp: renderApp, " +
   "changeActions: changeActions, " +
@@ -5649,6 +5651,74 @@ test("the feed is SHADOW MODE: it never moves the day's actual targets", functio
 
     const html = M.renderLiveTranscriptHtml(ls);
     assertEqual(html.indexOf("You: ") > -1 && html.indexOf("Gemini: ") > -1, true, "renders both You: and Gemini: cleanly");
+  });
+
+  // ==== Inline Dashboard weight entry ====
+  test("Dashboard renders always-ready empty weight input without +/- buttons and logs directly", function () {
+    M.state.weights = { "2026-12-30": { weight: 163.8, unit: "lbs" } };
+    M.state.date = "2026-12-31";
+    M.state.tab = "dashboard";
+    M.state.ui = {};
+    M.state.settings.weightUnit = "lbs";
+
+    const dashHtml = M.renderDashboard();
+    assertEqual(dashHtml.indexOf('id="dashboardWeightInput"') > -1, true, "renders inline weight input right on Dashboard");
+    assertEqual(dashHtml.indexOf('value=""') > -1, true, "starts empty with zero backspacing required");
+    assertEqual(dashHtml.indexOf("last 163.8") > -1, true, "shows last weight in placeholder only");
+
+    M.inputActions.dashboardWeightInput("163.4");
+    M.actions.logDashboardWeight();
+    assertEqual(M.state.weights["2026-12-31"].weight, 163.4, "logged directly from Dashboard");
+    assertEqual(M.state.ui.dashboardWeightInput, "", "clears input after logging");
+
+    const afterHtml = M.renderDashboard();
+    assertEqual(afterHtml.indexOf("✓ 163.4 lbs") > -1, true, "shows green logged badge on Dashboard row");
+
+    M.state.weights = {};
+    M.state.ui = {};
+  });
+
+  // ==== Android Health Connect (Renpho) automatic weight sync ====
+  test("mergeHealthConnectWeightSamples & syncHealthConnectWeights: converts kg->lbs, picks latest per day, skips tombstones, and respects newer manual edits", async function () {
+    M.state.weights = {
+      "2026-12-29": { weight: 164.0, unit: "lbs", timestamp: "2026-12-29T18:00:00.000Z", updatedAt: "2026-12-29T18:00:00.000Z" },
+    };
+    M.state.settings.weightUnit = "lbs";
+    M.markRecentlyDeleted("weight_entries", "2026-12-28");
+
+    const res = M.mergeHealthConnectWeightSamples([
+      // Deleted day -> must be skipped
+      { dataType: "weight", value: 75.0, unit: "kilogram", startDate: "2026-12-28T12:00:00.000Z" },
+      // Older than existing manual edit on 12-29 -> must NOT clobber 164.0
+      { dataType: "weight", value: 76.0, unit: "kilogram", startDate: "2026-12-29T12:00:00.000Z" },
+      // Two readings on 12-31 -> latest reading (74.2 kg = 163.6 lbs) wins
+      { dataType: "weight", value: 74.8, unit: "kilogram", startDate: "2026-12-31T11:00:00.000Z" },
+      { dataType: "weight", value: 74.2, unit: "kilogram", startDate: "2026-12-31T12:15:00.000Z" },
+    ]);
+    assertEqual(res.imported, 1, "imported only the 1 new day");
+    assertEqual(!!M.state.weights["2026-12-28"], false, "skipped tombstoned deleted date");
+    assertEqual(M.state.weights["2026-12-29"].weight, 164.0, "preserved newer manual weigh-in");
+    assertEqual(M.state.weights["2026-12-31"].weight, 163.6, "converted 74.2 kg -> 163.6 lbs from latest reading of the day");
+
+    // End-to-end plugin handshake via mocked window.Capacitor.Plugins.Health
+    sandbox.Capacitor = {
+      Plugins: {
+        Health: {
+          isAvailable: async function () { return { available: true, platform: "android" }; },
+          checkAuthorization: async function () { return { readAuthorized: ["weight"], readDenied: [], writeAuthorized: [], writeDenied: [] }; },
+          requestAuthorization: async function () { return { readAuthorized: ["weight"], readDenied: [], writeAuthorized: [], writeDenied: [] }; },
+          readSamples: async function () {
+            return { samples: [{ dataType: "weight", value: 73.9, unit: "kilogram", startDate: "2026-12-30T12:00:00.000Z" }] };
+          },
+        },
+      },
+    };
+    const syncOut = await M.syncHealthConnectWeights({ interactive: false });
+    assertEqual(syncOut.imported, 1, "auto-synced 1 sample from Capacitor Health plugin");
+    assertEqual(M.state.weights["2026-12-30"].weight, 162.9, "73.9 kg -> 162.9 lbs saved");
+    delete sandbox.Capacitor;
+    M.state.weights = {};
+    M.recentlyDeletedIds.weight_entries.clear();
   });
 
   console.log("\n" + pass + " passed, " + fail + " failed");

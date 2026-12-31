@@ -184,7 +184,7 @@ const WIZARD_TRIGGERS = {
 // Bump by 0.01 on every shipped change (see CLAUDE.md Deploy section) -- shown at the bottom of
 // Strategy > Data so Colin can glance at his phone and tell whether the latest push actually
 // landed there yet, rather than guessing from a possibly-stale service-worker cache.
-const APP_VERSION = "1.45";
+const APP_VERSION = "1.47";
 
 const SUPABASE_URL = "https://flwzhavwubgniepiwnqt.supabase.co";
 const SUPABASE_ANON_KEY = "sb_publishable_goCDpfYoolFIqfCVDUkXMw_10c2xGxb";
@@ -195,7 +195,7 @@ const DEFAULT_SETTINGS = {
   goalType: "cut", // "cut" | "bulk" | "maintain"
   goalWeight: 150, goalDate: "2026-09-14", goalRatePerWeek: "",
   startWeight: null, startDate: null,
-  aiProvider: "gemini", aiEnabled: true, geminiApiKey: "", liveTalkMode: "brief", liveThinkingLevel: "low", barcodeAutoLog: false,
+  aiProvider: "gemini", aiEnabled: true, geminiApiKey: "", liveTalkMode: "brief", liveThinkingLevel: "low", barcodeAutoLog: false, healthConnectSync: true,
   usdaApiKey: "", // personal api.data.gov key; blank = the shared, rate-limited DEMO_KEY
   macroPreset: "Custom",
   macroLocks: { protein: false, carbs: false, fat: false },
@@ -2709,6 +2709,7 @@ function renderDashboard() {
     progressBar(totals.protein, t.proteinTarget, C.protein, "Protein", (set.showPlantProtein && totals.plantProtein > 0) ? "(" + Math.round(totals.plantProtein) + "g plant-based)" : "") +
     progressBar(totals.carbs, t.carbsTarget, C.carbs, "Carbs", totals.fiber > 0 ? "(" + Math.round(totals.fiber) + "g fiber)" : "") +
     progressBar(totals.fat, t.fatTarget, C.fat, "Fat") +
+    renderDashboardWeightRow(state.date) +
     renderDayBoostBlock(t.boost) +
     renderDashboardFeedBlock(state.date, t)
   );
@@ -2802,6 +2803,65 @@ function renderDashboardFeedBlock(dateStr, dayTargets) {
   html += '</div>';
   return html;
 }
+
+// Always-visible, 1-click-to-type weight entry row right on the Dashboard card:
+// empty input (never pre-filled, so zero backspacing), no +/- stepper buttons, no expand toggle.
+function renderDashboardWeightRow(dateStr) {
+  const unit = state.settings.weightUnit || "lbs";
+  const todayEntry = state.weights && state.weights[dateStr];
+  let lastWeight = null;
+  if (!todayEntry) {
+    const dates = Object.keys(state.weights || {}).sort();
+    for (let i = dates.length - 1; i >= 0; i--) {
+      const w = state.weights[dates[i]] && parseFloat(state.weights[dates[i]].weight);
+      if (isFinite(w) && w > 0) {
+        if (dates[i] <= dateStr) { lastWeight = w; break; }
+        if (lastWeight == null) lastWeight = w;
+      }
+    }
+  }
+  const placeholder = todayEntry
+    ? "Logged " + todayEntry.weight + " " + (todayEntry.unit || unit) + " — type to update"
+    : (lastWeight != null ? "Weight (" + unit + ") · last " + lastWeight : "Enter weight (" + unit + ")");
+  const curVal = state.ui.dashboardWeightInput || "";
+
+  return '<div style="border-top:1px solid ' + C.border + ';margin-top:14px;padding-top:12px">' +
+    '<div style="display:flex;align-items:center;gap:8px">' +
+      '<span style="font-size:13px;font-weight:600;color:' + (todayEntry ? C.success : C.textSec) + ';white-space:nowrap">' +
+        (todayEntry ? "✓ " + esc(todayEntry.weight + " " + (todayEntry.unit || unit)) : "⚖️ Weight") +
+      '</span>' +
+      textInput({
+        id: "dashboardWeightInput",
+        value: curVal,
+        type: "number",
+        placeholder: placeholder,
+        bind: "dashboardWeightInput",
+        enter: "logDashboardWeight",
+        style: "flex:1;min-width:0;padding:8px 10px;font-size:14px",
+      }) +
+      btn({ label: "Log", action: "logDashboardWeight", small: true }) +
+    '</div>' +
+    (getHealthConnectPlugin() && healthConnectState.needsAuth && state.settings.healthConnectSync !== false
+      ? '<div style="margin-top:8px"><button class="chip" data-action="syncHealthConnectNow" style="width:100%;text-align:center;font-size:12px">🔗 Tap once to auto-sync Renpho via Health Connect</button></div>'
+      : '') +
+  '</div>';
+}
+
+inputActions.dashboardWeightInput = function(val) {
+  state.ui.dashboardWeightInput = val;
+};
+
+actions.logDashboardWeight = function() {
+  const w = parseFloat(state.ui.dashboardWeightInput);
+  if (!w || w <= 0) return;
+  const unit = state.settings.weightUnit || "lbs";
+  const stamp = new Date().toISOString();
+  state.weights[state.date] = { weight: w, unit: unit, timestamp: stamp, updatedAt: stamp };
+  saveWeights();
+  state.ui.dashboardWeightInput = "";
+  showToast("✓ " + w + " " + unit + " logged");
+  rerender();
+};
 
 // Toggling and stepping are all BUTTONS (no text inputs), so plain rerender() per tap is safe
 // -- the no-rerender-on-keystroke rule only bites on typed fields.
@@ -8033,11 +8093,29 @@ function renderWeightTab() {
     html += card('<div style="text-align:center;padding:30px"><div style="font-size:28px;margin-bottom:8px">\u{1F4C8}</div><div style="color:' + C.textMut + ';font-size:14px">Log at least 2 days of weight to see your chart</div></div>');
   }
 
+  const hcNative = !!getHealthConnectPlugin();
   html += card(
-    '<h3 class="cardTitle" style="margin-bottom:8px">Import Data</h3>' +
-    '<div style="color:' + C.textMut + ';font-size:13px;margin-bottom:12px">Import weight history from Renpho CSV export</div>' +
-    '<input type="file" accept=".csv" id="renphoFileInput" data-change="renphoImport" style="display:none">' +
-    btn({ label: "\u{1F4C1} Import Renpho CSV", action: "clickRenphoImport", outline: true, small: true }) +
+    '<h3 class="cardTitle" style="margin-bottom:8px">Renpho &amp; Health Connect</h3>' +
+    '<div style="display:flex;justify-content:space-between;align-items:center;padding:10px 12px;background:' + C.inputBg + ';border-radius:10px;border:1px solid ' + C.border + ';margin-bottom:10px">' +
+      '<div><div style="font-size:13px;font-weight:600">Auto-Sync Android Health Connect</div><div style="color:' + C.textMut + ';font-size:11px;margin-top:2px">' +
+        (hcNative
+          ? (healthConnectState.authorized ? "Connected — auto-imports new Renpho weigh-ins when you open MacroLog" : "Turn on Health Connect inside Renpho Health (Me → Apps), then tap Connect below")
+          : "Active inside the MacroLog Android app (turn on Health Connect in Renpho Health → Me → Apps)") +
+      '</div></div>' +
+      toggleSwitch(state.settings.healthConnectSync !== false, "toggleHealthConnectSync") +
+    '</div>' +
+    '<div class="rowWrap" style="margin-bottom:10px">' +
+      btn({
+        label: healthConnectState.syncing ? "Syncing…" : (healthConnectState.authorized ? "\u{1F504} Sync Health Connect Now" : "\u{1F517} Connect & Sync Health Connect"),
+        action: "syncHealthConnectNow",
+        small: true,
+        outline: !!healthConnectState.authorized,
+        disabled: !!healthConnectState.syncing,
+      }) +
+      '<input type="file" accept=".csv" id="renphoFileInput" data-change="renphoImport" style="display:none">' +
+      btn({ label: "\u{1F4C1} Import Renpho CSV", action: "clickRenphoImport", outline: true, small: true }) +
+    '</div>' +
+    (healthConnectState.statusMsg ? '<div style="margin-top:6px;padding:8px 12px;background:' + (healthConnectState.statusErr ? C.danger : C.success) + '15;border-radius:8px;color:' + (healthConnectState.statusErr ? C.danger : C.success) + ';font-size:12px">' + esc(healthConnectState.statusMsg) + '</div>' : '') +
     (wu.importMsg ? '<div style="margin-top:8px;padding:8px 12px;background:' + C.success + '15;border-radius:8px;color:' + C.success + ';font-size:13px">' + esc(wu.importMsg) + '</div>' : '')
   );
 
@@ -8527,6 +8605,198 @@ actions.logWeight = function() {
   saveWeights();
   wu.input = "";
   rerender();
+};
+
+// ---- Android Health Connect Auto-Sync (Renpho -> Health Connect -> MacroLog) ----
+// Uses `@capgo/capacitor-health` (`window.Capacitor.Plugins.Health`) when running inside the
+// Android Capacitor APK. Health Connect always reports `weight` samples in kilograms (`unit:
+// "kilogram"`), which we convert to Colin's `state.settings.weightUnit`, bucket by local
+// calendar date (keeping the latest reading of each day), skip tombstoned deletes, and respect
+// newer manual edits on the same day.
+const healthConnectState = {
+  available: false,
+  authorized: false,
+  needsAuth: false,
+  syncing: false,
+  lastAutoSyncMs: 0,
+  statusMsg: "",
+  statusErr: false,
+};
+
+function getHealthConnectPlugin() {
+  if (typeof window === "undefined") return null;
+  const cap = window.Capacitor;
+  return (cap && cap.Plugins && cap.Plugins.Health) ? cap.Plugins.Health : null;
+}
+
+function mergeHealthConnectWeightSamples(samples) {
+  if (!Array.isArray(samples) || samples.length === 0) return { imported: 0, latestDate: null };
+  const targetUnit = state.settings.weightUnit || "lbs";
+  // Keep only the newest valid reading per local calendar date.
+  const latestByDate = {};
+  samples.forEach(function(s) {
+    if (!s || typeof s !== "object") return;
+    const rawVal = parseFloat(s.value);
+    if (!isFinite(rawVal) || rawVal <= 0) return;
+    const unitStr = String(s.unit || "kilogram").toLowerCase();
+    const kg = (unitStr === "pound" || unitStr === "lb" || unitStr === "lbs") ? (rawVal / 2.20462) : rawVal;
+    if (kg < 20 || kg > 250) return;
+    const iso = s.startDate || s.endDate;
+    if (!iso) return;
+    const dt = new Date(iso);
+    if (isNaN(dt.getTime())) return;
+    const dateStr = fmtDate(dt);
+    const prev = latestByDate[dateStr];
+    if (!prev || dt.getTime() >= prev.ms) {
+      latestByDate[dateStr] = { kg: kg, iso: dt.toISOString(), ms: dt.getTime() };
+    }
+  });
+
+  let imported = 0;
+  let latestDate = null;
+  Object.keys(latestByDate).sort().forEach(function(dateStr) {
+    if (wasRecentlyDeleted("weight_entries", dateStr)) return;
+    const item = latestByDate[dateStr];
+    const converted = targetUnit === "lbs" ? round1(item.kg * 2.20462) : round1(item.kg);
+    const existing = state.weights[dateStr];
+    if (!existing) {
+      state.weights[dateStr] = { weight: converted, unit: targetUnit, timestamp: item.iso, updatedAt: item.iso };
+      imported++;
+      latestDate = dateStr;
+    } else {
+      const existingMs = existing.updatedAt ? new Date(existing.updatedAt).getTime() : 0;
+      const sameVal = existing.unit === targetUnit && Math.abs((parseFloat(existing.weight) || 0) - converted) < 0.05;
+      if (!sameVal && (!existingMs || item.ms > existingMs)) {
+        state.weights[dateStr] = { weight: converted, unit: targetUnit, timestamp: item.iso, updatedAt: item.iso };
+        imported++;
+        latestDate = dateStr;
+      }
+    }
+  });
+  if (imported > 0) saveWeights();
+  return { imported: imported, latestDate: latestDate };
+}
+
+async function syncHealthConnectWeights(opts) {
+  const interactive = !!(opts && opts.interactive);
+  const Health = getHealthConnectPlugin();
+  if (!Health) {
+    if (interactive) {
+      healthConnectState.statusErr = true;
+      healthConnectState.statusMsg = "Open MacroLog in the Android app to connect Health Connect (make sure the latest Android Studio build is installed).";
+      rerender();
+    }
+    return { skipped: true };
+  }
+  if (!interactive && state.settings.healthConnectSync === false) return { skipped: true };
+  if (healthConnectState.syncing) return { skipped: true };
+
+  healthConnectState.syncing = true;
+  if (interactive) { healthConnectState.statusMsg = ""; healthConnectState.statusErr = false; rerender(); }
+
+  try {
+    const avail = await Health.isAvailable();
+    if (!avail || !avail.available) {
+      healthConnectState.available = false;
+      healthConnectState.syncing = false;
+      if (interactive) {
+        healthConnectState.statusErr = true;
+        healthConnectState.statusMsg = (avail && avail.reason) || "Health Connect is not available on this device.";
+        rerender();
+      }
+      return { unavailable: true };
+    }
+    healthConnectState.available = true;
+
+    const authCheck = await Health.checkAuthorization({ read: ["weight"], write: [] });
+    let isAuthed = !!(authCheck && Array.isArray(authCheck.readAuthorized) && authCheck.readAuthorized.indexOf("weight") >= 0);
+
+    if (!isAuthed) {
+      if (!interactive) {
+        const neededBefore = healthConnectState.needsAuth;
+        healthConnectState.needsAuth = true;
+        healthConnectState.authorized = false;
+        healthConnectState.syncing = false;
+        if (!neededBefore) safeAutoSyncRerender();
+        return { needsAuth: true };
+      }
+      const req = await Health.requestAuthorization({ read: ["weight"], write: [] });
+      isAuthed = !!(req && Array.isArray(req.readAuthorized) && req.readAuthorized.indexOf("weight") >= 0);
+      if (!isAuthed) {
+        healthConnectState.needsAuth = true;
+        healthConnectState.authorized = false;
+        healthConnectState.syncing = false;
+        healthConnectState.statusErr = true;
+        healthConnectState.statusMsg = "Weight read permission wasn’t granted in Health Connect.";
+        rerender();
+        return { denied: true };
+      }
+    }
+
+    healthConnectState.authorized = true;
+    healthConnectState.needsAuth = false;
+    healthConnectState.lastAutoSyncMs = Date.now();
+
+    const endIso = new Date().toISOString();
+    const startDt = new Date();
+    startDt.setDate(startDt.getDate() - 30);
+    const res = await Health.readSamples({
+      dataType: "weight",
+      startDate: startDt.toISOString(),
+      endDate: endIso,
+      limit: 100,
+      ascending: true,
+    });
+    const samples = (res && Array.isArray(res.samples)) ? res.samples : [];
+    const merged = mergeHealthConnectWeightSamples(samples);
+    healthConnectState.syncing = false;
+
+    const unit = state.settings.weightUnit || "lbs";
+    if (merged.imported > 0) {
+      const todayW = state.weights[todayStr()];
+      const toastMsg = (merged.latestDate === todayStr() && todayW)
+        ? "⚖️ Synced today’s weight: " + todayW.weight + " " + unit
+        : "⚖️ Synced " + merged.imported + " weigh-in" + (merged.imported === 1 ? "" : "s") + " from Health Connect";
+      healthConnectState.statusErr = false;
+      healthConnectState.statusMsg = toastMsg;
+      showToast(toastMsg);
+      if (interactive) rerender(); else safeAutoSyncRerender();
+    } else if (interactive) {
+      healthConnectState.statusErr = false;
+      healthConnectState.statusMsg = samples.length > 0
+        ? "Up to date — all " + samples.length + " recent Health Connect weigh-ins are already logged."
+        : "Connected! No weigh-ins found in Health Connect for the last 30 days yet (check Renpho Health → Me → Apps → Health Connect).";
+      rerender();
+    }
+    return { imported: merged.imported, samplesFound: samples.length };
+  } catch (e) {
+    healthConnectState.syncing = false;
+    if (interactive) {
+      healthConnectState.statusErr = true;
+      healthConnectState.statusMsg = (e && e.message) ? e.message : String(e);
+      rerender();
+    }
+    return { error: (e && e.message) || String(e) };
+  }
+}
+
+function safeAutoSyncRerender() {
+  if (typeof document !== "undefined" && document.activeElement) {
+    const tag = document.activeElement.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA") return;
+  }
+  rerender();
+}
+
+actions.toggleHealthConnectSync = function() {
+  state.settings.healthConnectSync = state.settings.healthConnectSync === false ? true : false;
+  saveSettings();
+  rerender();
+  if (state.settings.healthConnectSync) syncHealthConnectWeights({ interactive: false });
+};
+
+actions.syncHealthConnectNow = function() {
+  syncHealthConnectWeights({ interactive: true });
 };
 
 actions.clickRenphoImport = function() { const el = document.getElementById("renphoFileInput"); if (el) el.click(); };
@@ -11090,7 +11360,10 @@ if (state.session) {
     // recentFoods/favorites from the cloud (e.g. after a local eviction wiped History) needs a
     // repaint too, or the History tab would keep showing "empty" until the user navigated.
     if (result && result.data && result.data.totalAdded > 0) rerender();
+    syncHealthConnectWeights({ interactive: false });
   });
+} else {
+  syncHealthConnectWeights({ interactive: false });
 }
 
 // If the app has been backgrounded for a while (not just a quick app-switch), treat
@@ -11113,6 +11386,9 @@ document.addEventListener("visibilitychange", function() {
       rerender();
     }
     hiddenSinceMs = null;
+    if (Date.now() - (healthConnectState.lastAutoSyncMs || 0) > 30 * 1000) {
+      syncHealthConnectWeights({ interactive: false });
+    }
   }
 });
 // Covers actual navigation away/tab close, which visibilitychange doesn't always precede
